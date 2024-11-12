@@ -1,3 +1,8 @@
+"""
+@brief: This file is to check the location of the the GFW. By checking the last IP address of the traceroute, we can determine the location of the GFW.
+The location of the IP address is determined by the GeoLite2-City.mmdb database.
+@output: The output is saved in the folder "../../Lib/AfterDomainChange/Carrier Provider/GFWLocation" folder with the filename "GFW_Location_results_YYYYMMDD_HHMMSS.csv".
+"""
 import concurrent.futures
 import csv
 import os
@@ -5,8 +10,8 @@ import re
 import shutil
 import socket
 import subprocess
-from datetime import datetime, timedelta
 import time
+from datetime import datetime, timedelta
 from urllib.request import urlretrieve
 
 import geoip2.database
@@ -20,7 +25,7 @@ def get_domains_list() -> list:
 
     @details This function reads a CSV file containing domain information and returns a list of domains.
     """
-    csv_file = "./db/domains_list.csv"
+    csv_file = "../Import/domains_list.csv"
     domains = []
     with open(csv_file, 'r') as file:
         reader = csv.reader(file)
@@ -40,7 +45,7 @@ def download_geoip_database() -> None:
   @return None
   """
   # Constants
-  GEOIP_DB_PATH = os.path.join(os.path.dirname(__file__), "./db/GeoLite2-City.mmdb")
+  GEOIP_DB_PATH = os.path.join(os.path.dirname(__file__), "../Import/GeoLite2-City.mmdb")
   if not os.path.exists(GEOIP_DB_PATH):
     urlretrieve("https://github.com/P3TERX/GeoLite.mmdb/raw/download/GeoLite2-City.mmdb", GEOIP_DB_PATH)
 
@@ -142,7 +147,7 @@ def lookup_ip(ip: str) -> str:
       Returns "Local IP lookup failed: <error_message>" if any other exception occurs.
   """
   try:
-    with geoip2.database.Reader("./db/GeoLite2-City.mmdb") as reader:
+    with geoip2.database.Reader("../Import/GeoLite2-City.mmdb") as reader:
       response = reader.city(ip)
       country = response.country.name
       region = response.subdivisions.most_specific.name if response.subdivisions else "Unknown"
@@ -253,7 +258,7 @@ def save_to_file(results: dict) -> None:
   @return None
   """
   filename = f'GFW_Location_results_{datetime.now().strftime("%Y%m%d_%H%M%S")}.csv'
-  folder_path = "../Data/AfterDomainChange/China-Mobile/GFWLocation/"
+  folder_path = "../../Lib/AfterDomainChange/China-Mobile/GFWLocation/"
   os.makedirs(folder_path, exist_ok=True)
   filepath = os.path.join(folder_path, filename)
   with open(filepath, "w") as f:

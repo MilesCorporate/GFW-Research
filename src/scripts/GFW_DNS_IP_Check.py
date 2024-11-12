@@ -1,3 +1,8 @@
+"""
+@brief: This file is the script to check the DNS poisoning of a list of domains on multiple DNS servers.
+The script queries the A and AAAA records of each domain on each DNS server and saves the results to a CSV file.
+@output: A CSV file containing the results of the DNS checks.
+"""
 import asyncio
 import csv
 import os
@@ -62,7 +67,7 @@ async def check_poisoning() -> list:
   """
   dns_servers = get_dns_servers()
 
-  file_path = os.path.join(os.path.dirname(__file__), './db/domains_list.csv')
+  file_path = os.path.join(os.path.dirname(__file__), '../Import/domains_list.csv')
   results = []
   timestamp = datetime.now().isoformat()
 
@@ -93,7 +98,7 @@ async def check_poisoning() -> list:
         'result_ipv6': dns_results['ipv6'],
       })
     except Exception as e:
-      error_folder_path = '../Data/AfterDomainChange/China-Mobile/Error'
+      error_folder_path = '../Lib/AfterDomainChange/China-Mobile/Error'
       os.makedirs(error_folder_path, exist_ok=True)
       error_filename = f"ErrorDomains_{datetime.now().strftime('%Y_%m_%d')}.txt"
       error_filepath = os.path.join(error_folder_path, error_filename)
@@ -110,7 +115,7 @@ def save_results(results: list) -> None:
   @return: None
   """
   filename = f'DNS_Checking_Result_{datetime.now().strftime("%Y_%m_%d_%H_%M")}.csv'
-  folder_path = '../Data/AfterDomainChange/China-Mobile/DNSPoisoning'
+  folder_path = '../Lib/AfterDomainChange/China-Mobile/DNSPoisoning'
   os.makedirs(folder_path, exist_ok=True)
   filepath = f"{folder_path}/{filename}"
 
