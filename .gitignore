@@ -100,3 +100,7 @@ Research/
 /Lib/AfterDomainChange/
 /Lib/BeforeDomainChange/
 /Lib/*.7z
+
+# 历史重写前的完整备份（确认无误后可手动删除）
+/data/backup/
+*.bundle
