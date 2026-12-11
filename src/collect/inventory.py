@@ -76,11 +76,46 @@ def is_valid_domain(domain: str) -> bool:
   return bool(_DOMAIN_RE.match(domain))
 
 
+def load_domains_from_json(path: Path) -> tuple[list[str], list[tuple[int, str, str]]]:
+  """从 domains.list.v1 JSON 加载域名列表。
+
+  相比 CSV，JSON 版本携带来源/快照/分组元数据，且域名已预先校验过。
+  这里仍重新校验一遍：列表文件可能被手工改动。
+  """
+  import json
+
+  data = json.loads(path.read_text(encoding="utf-8"))
+  entries = data.get("domains")
+  if entries is None:
+    raise ValueError(f"JSON domain list missing 'domains': {path}")
+
+  accepted: list[str] = []
+  rejected: list[tuple[int, str, str]] = []
+  seen: set[str] = set()
+  for idx, entry in enumerate(entries, start=1):
+    domain = str(entry.get("domain", "")).strip().lower().rstrip(".")
+    if not domain:
+      rejected.append((idx, "", "empty domain"))
+      continue
+    if not is_valid_domain(domain):
+      rejected.append((idx, domain, "invalid domain syntax"))
+      continue
+    if domain in seen:
+      rejected.append((idx, domain, "duplicate"))
+      continue
+    seen.add(domain)
+    accepted.append(domain)
+  return accepted, rejected
+
+
 def load_domains(path: Path) -> tuple[list[str], list[tuple[int, str, str]]]:
   """读取域名清单。返回 (去重后的合法域名, 被拒绝的行)。
 
   去重保持首次出现顺序 —— 顺序影响采集节奏，需可复现。
   """
+  if path.suffix.lower() == ".json":
+    return load_domains_from_json(path)
+
   accepted: list[str] = []
   rejected: list[tuple[int, str, str]] = []
   seen: set[str] = set()

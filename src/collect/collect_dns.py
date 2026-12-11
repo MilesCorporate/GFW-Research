@@ -10,9 +10,10 @@ from __future__ import annotations
 
 import argparse
 import sys
+from dataclasses import replace
 from pathlib import Path
 
-from . import records
+from . import records, scheduler
 from .config import CollectConfig, default_config
 from .inventory import load_baseline, load_inventory
 from .records import sha256_file
@@ -39,13 +40,20 @@ def build_parser() -> argparse.ArgumentParser:
                  help="最多处理多少个域名（调试用）")
   p.add_argument("--resolver-limit", type=int, default=None,
                  help="最多使用多少个解析器（调试用）")
-  p.add_argument("--concurrency", type=int, default=64)
+  p.add_argument("--concurrency", type=int, default=None,
+                 help="并发度。默认按目标机器自动推导（推荐）")
+  p.add_argument("--engine", default="async", choices=["async", "threads"],
+                 help="执行模型。async 内存与并发解耦（默认）；"
+                      "threads 每线程约 25-40MB，不要超过 200")
   p.add_argument("--timeout", type=float, default=3.0)
   p.add_argument("--retries", type=int, default=1)
   p.add_argument("--no-0x20", action="store_true",
                  help="关闭 0x20 大小写随机化")
   p.add_argument("--no-edns", action="store_true",
                  help="不发送 EDNS0 OPT 记录")
+  p.add_argument("--no-tcp-fallback", action="store_true",
+                 help="UDP 响应 TC=1 时不改用 TCP 重查。"
+                      "警告：这会让'答案被截断'被误读为'没有答案'")
   p.add_argument("--progress-db", type=Path, default=None,
                  help="断点数据库路径，默认 <out>/progress.sqlite")
   p.add_argument("--no-resume", action="store_true",
@@ -64,11 +72,11 @@ def resolve_config(args: argparse.Namespace) -> CollectConfig:
     updates["domains_file"] = args.domains
   if args.resolvers is not None:
     updates["resolvers_file"] = args.resolvers
-  updates.update(timeout=args.timeout, retries=args.retries,
-                 concurrency=args.concurrency)
+  updates.update(timeout=args.timeout, retries=args.retries)
+  if args.concurrency is not None:
+    updates["concurrency"] = args.concurrency
   if not updates:
     return cfg
-  from dataclasses import replace
   return replace(cfg, **updates)
 
 
@@ -129,8 +137,10 @@ def main(argv: list[str] | None = None) -> int:
       "timeout": cfg.timeout,
       "retries": cfg.retries,
       "concurrency": cfg.concurrency,
+      "engine": args.engine,
       "use_0x20": not args.no_0x20,
       "edns_buffer": None if args.no_edns else cfg.edns_buffer,
+      "tcp_fallback": not args.no_tcp_fallback,
       "region_filter": args.region,
       "domain_limit": args.limit,
       "resolver_limit": args.resolver_limit,
@@ -138,6 +148,21 @@ def main(argv: list[str] | None = None) -> int:
       "rejected_domains": len(inventory.rejected_domains),
       "rejected_resolvers": len(inventory.rejected_resolvers),
   }
+
+  # 并发度：未显式指定时按机器推导，并打印推导依据（可审计）
+  if args.concurrency is None:
+    rec = scheduler.recommend_concurrency()
+    cfg = replace(cfg, concurrency=rec["suggested_async_concurrency"])
+    print(f"并发度:      {cfg.concurrency} (自动推导)")
+    print(f"  依据: CPUs={rec['derivation']['cpu_total']}, "
+          f"Little's Law 需要 {rec['derivation']['little_law_needed']}, "
+          f"内存允许 {rec['derivation']['memory_cap']}")
+    if args.engine == "threads":
+      print(f"  警告: threads 引擎安全上限约 {rec['thread_safe_concurrency']}，"
+            f"每线程 25-40MB")
+  else:
+    print(f"并发度:      {cfg.concurrency} (手动指定)")
+  print(f"执行引擎:    {args.engine}")
 
   ctx = records.RunContext.create(cfg.out_dir, input_hashes, params)
   print(f"\nrun_id:      {ctx.run_id}")
@@ -160,6 +185,8 @@ def main(argv: list[str] | None = None) -> int:
         retries=cfg.retries,
         edns_buffer=None if args.no_edns else cfg.edns_buffer,
         use_0x20=not args.no_0x20,
+        tcp_fallback=not args.no_tcp_fallback,
+        engine=args.engine,
     )
   except KeyboardInterrupt:
     print("\n中断。已采集的数据已落盘，可用同一命令续采。", file=sys.stderr)

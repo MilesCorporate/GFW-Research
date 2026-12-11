@@ -97,6 +97,11 @@ def build_report(observations: list[Any],
               "解析失败。**不是**污染证据，只是可用性事实。",
           "R5.no_response":
               "无响应。**不是**污染证据，超时原因无法区分。",
+          "R8.truncation_resolved":
+              "UDP 响应被截断，TCP 回退已取得完整答案。数据完整性提示。",
+          "R8.truncation_unresolved":
+              "UDP 响应被截断且 TCP 回退失败。该观测的答案集合不完整，"
+              "不能据此判断记录是否存在。**不是**污染证据。",
           "R6.cross_resolver_split":
               "境内外视角答案分裂。CDN/GeoDNS 会产生同样模式，需独立佐证。",
           "R7.temporal_instability":

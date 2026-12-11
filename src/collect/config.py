@@ -43,8 +43,11 @@ class CollectConfig:
   # ---- 采集参数 ----
   timeout: float = 3.0
   retries: int = 2
-  concurrency: int = 64
+  concurrency: int = 512
   edns_buffer: int = 4096
+  # UDP 响应 TC=1 时是否用 TCP 重查。默认开启 ——
+  # 关闭会把"答案被截断"误读为"没有答案"。
+  tcp_fallback: bool = True
 
   def __post_init__(self) -> None:
     object.__setattr__(self, "domains_file",

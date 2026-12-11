@@ -492,6 +492,56 @@ class TestScheduler(unittest.TestCase):
                                         records.REC_ERROR)]
       self.assertEqual(len(body), 2)
 
+  def test_no_scheduler_errors(self):
+    """scheduler_error 意味着调度器内部崩了，绝不该出现在正常路径。
+
+    这个断言是为了抓住「记录构造时参数传错」这类静默失败 ——
+    它曾经让线程引擎的 136 个任务全部变成 scheduler_error，
+    而只检查记录条数的测试仍然通过。
+    """
+    for engine in ("async", "threads"):
+      with tempfile.TemporaryDirectory() as td:
+        out = Path(td)
+        ctx = records.RunContext.create(out, {}, {"expected_units": 2})
+        r = Resolver(provider="X", region="Global", ipv4="127.0.0.1",
+                     ipv6=None)
+        plans = list(scheduler.iter_plan(["a.test", "b.test"], ["A"], [r]))
+        counts = scheduler.run_collection(
+            ctx, plans, None, concurrency=2, timeout=0.2, retries=0,
+            engine=engine)
+        self.assertNotIn("scheduler_error", counts,
+                         f"{engine} 引擎出现 scheduler_error: {counts}")
+        recs = list(records.iter_jsonl(ctx.out_file))
+        body = [x for x in recs
+                if x["record_type"] in (records.REC_OBSERVATION,
+                                        records.REC_ERROR)]
+        self.assertEqual(len(body), 2, f"{engine}: 每个 plan 应有且仅有 1 条记录")
+
+  def test_async_and_thread_engines_produce_same_schema(self):
+    """两个引擎产出的记录结构必须一致，否则下游无法统一处理。"""
+    outputs = {}
+    for engine in ("async", "threads"):
+      with tempfile.TemporaryDirectory() as td:
+        out = Path(td)
+        ctx = records.RunContext.create(out, {}, {})
+        r = Resolver(provider="X", region="Global", ipv4="127.0.0.1",
+                     ipv6=None)
+        plans = list(scheduler.iter_plan(["one.test"], ["A"], [r]))
+        scheduler.run_collection(ctx, plans, None, concurrency=1,
+                                 timeout=0.2, retries=0, engine=engine)
+        recs = [x for x in records.iter_jsonl(ctx.out_file)
+                if x["record_type"] == records.REC_OBSERVATION]
+        self.assertEqual(len(recs), 1, engine)
+        outputs[engine] = recs[0]
+    async_rec, thread_rec = outputs["async"], outputs["threads"]
+    self.assertEqual(set(async_rec), set(thread_rec))
+    self.assertEqual(set(async_rec["probe"]), set(thread_rec["probe"]))
+    att_a = async_rec["probe"]["attempts"]
+    att_t = thread_rec["probe"]["attempts"]
+    self.assertEqual(len(att_a), len(att_t))
+    if att_a and att_t:
+      self.assertEqual(set(att_a[0]), set(att_t[0]))
+
   def test_resume_skips_completed(self):
     with tempfile.TemporaryDirectory() as td:
       out = Path(td)

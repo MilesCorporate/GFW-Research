@@ -386,3 +386,32 @@ def edns_info(msg: DNSMessage) -> dict[str, Any] | None:
           "do": (rr.ttl >> 15) & 1,
       }
   return None
+
+
+# ---------------------------------------------------------------------------
+# TCP 传输 (RFC 1035 §4.2.2)
+# ---------------------------------------------------------------------------
+
+
+def frame_tcp_message(payload: bytes) -> bytes:
+  """给 DNS 报文加 2 字节长度前缀，用于 TCP 传输。"""
+  if len(payload) > 0xFFFF:
+    raise DNSDecodeError(f"message too large for TCP framing: {len(payload)}")
+  return struct.pack("!H", len(payload)) + payload
+
+
+def try_parse_tcp_frame(buf: bytes) -> tuple[DNSMessage | None, int]:
+  """从缓冲区头部解析一个 TCP 帧。
+
+  返回 (消息 或 None, 已消费字节数)。
+  数据不足时返回 (None, 0)，调用方应继续读取。
+  """
+  if len(buf) < 2:
+    return None, 0
+  (length,) = struct.unpack("!H", buf[:2])
+  if length == 0:
+    raise DNSDecodeError("zero-length DNS-over-TCP frame")
+  if len(buf) < 2 + length:
+    return None, 0
+  message = parse_message(buf[2:2 + length])
+  return message, 2 + length

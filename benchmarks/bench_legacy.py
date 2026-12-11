@@ -336,10 +336,12 @@ def main() -> int:
     print(f"  {n:>7,} rows: 峰值 {r['old_peak_mb']}MB -> {r['new_peak_mb']}MB "
           f"({r['peak_reduction']}x 降低)")
 
-  print("\n[3] 锁粒度 (8 线程)")
+  print("\n[3] 锁粒度 (8 线程) —— 实测证明这不是有效优化")
   r = bench_lock_granularity(40_000)
   print(f"  {r['n_docs']:>7,} docs: {r['old_seconds']}s -> "
         f"{r['new_seconds']}s ({r['speedup']}x)")
+  print("  说明: GIL 下 CPU 密集线程本就无并行收益。缩小锁粒度不解决问题，")
+  print("        真正该做的是去掉锁或改多进程。此项保留仅为记录结论。")
 
   print("\n[4] gc.collect() 每 1000 条")
   r = bench_gc(200_000)

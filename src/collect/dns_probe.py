@@ -88,6 +88,82 @@ def _recv_udp(sock: socket.socket,
     return None, _classify_os_error(exc)
 
 
+def query_tcp(resolver_ip: str,
+              query: bytes,
+              *,
+              timeout: float = 3.0,
+              port: int = 53) -> dict[str, Any]:
+  """通过 TCP 发送一条 DNS 查询。
+
+  RFC 1035 §4.2.2：TCP 承载的 DNS 报文前置 2 字节长度。
+
+  为什么需要它：UDP 响应设置 TC(truncated) 位时，只返回了部分记录。
+  不重试 TCP 就会把"答案被截断"误判为"没有答案" —— 这是测量上的失真。
+  重试 TCP 才能看到解析器真正想返回的完整答案。
+
+  返回纯事实 dict，不抛网络异常（失败编码进 outcome）。
+  """
+  family = socket.AF_INET6 if ":" in resolver_ip else socket.AF_INET
+  sockaddr: Any = (resolver_ip, port, 0, 0) if family == socket.AF_INET6 \
+      else (resolver_ip, port)
+  framed = dns_wire.frame_tcp_message(query)
+
+  result: dict[str, Any] = {"transport": "tcp", "query_bytes": len(query)}
+  started = time.perf_counter()
+  sock = socket.socket(family, socket.SOCK_STREAM)
+  sock.settimeout(timeout)
+  try:
+    sock.connect(sockaddr)
+    sock.sendall(framed)
+    result["send_ms"] = round((time.perf_counter() - started) * 1000, 3)
+
+    # 先读 2 字节长度前缀，再读正文
+    buffer = b""
+    msg = None
+    deadline = time.monotonic() + timeout
+    while True:
+      remaining = deadline - time.monotonic()
+      if remaining <= 0:
+        result["outcome"] = "timeout"
+        result["total_ms"] = round(
+            (time.perf_counter() - started) * 1000, 3)
+        return result
+      sock.settimeout(remaining)
+      chunk = sock.recv(65535)
+      if not chunk:
+        result["outcome"] = "unexpected_eof"
+        result["total_ms"] = round(
+            (time.perf_counter() - started) * 1000, 3)
+        return result
+      buffer += chunk
+      try:
+        msg, consumed = dns_wire.try_parse_tcp_frame(buffer)
+      except DNSDecodeError as exc:
+        result["outcome"] = "malformed_response"
+        result["decode_error"] = str(exc)[:500]
+        result["total_ms"] = round(
+            (time.perf_counter() - started) * 1000, 3)
+        return result
+      if msg is not None:
+        result["response_bytes"] = consumed - 2
+        result["response_sha256"] = _sha256(buffer[2:consumed])
+        break
+
+  except socket.timeout:
+    result["outcome"] = "timeout"
+  except OSError as exc:
+    result["outcome"] = _classify_os_error(exc)
+    result["os_error"] = {"errno": exc.errno, "message": str(exc)[:500]}
+  else:
+    result["outcome"] = "response"
+    result["response"] = _message_to_dict(msg)
+  finally:
+    result.setdefault("total_ms",
+                      round((time.perf_counter() - started) * 1000, 3))
+    sock.close()
+  return result
+
+
 def probe_dns(domain: str,
               qtype: str,
               resolver_ip: str,
@@ -96,12 +172,31 @@ def probe_dns(domain: str,
               retries: int = 1,
               edns_buffer: int | None = DEFAULT_EDNS_BUFFER,
               use_0x20: bool = True,
-              rng: random.Random | None = None) -> dict[str, Any]:
+              rng: random.Random | None = None,
+              tcp_fallback: bool = True,
+              port: int = 53) -> dict[str, Any]:
   """对一个 (domain, qtype, resolver) 三元组做一次完整探测。
 
   返回一个纯数据的 dict；所有耗时单位是毫秒。
   网络层失败会被编码进返回值的 `outcome` 字段，而不是抛异常 ——
   因为"超时"本身就是一个需要被记录的观测事实。
+
+  `tcp_fallback=True` 时，若 UDP 响应设置了 TC(truncated) 位，
+  会自动用 TCP 重查同一个问题。两次的结果都记录在返回值里：
+
+      {
+        "outcome": "response",
+        "attempts": [ <UDP 尝试> ],
+        "tcp_fallback": {
+            "triggered": True,
+            "trigger_reason": "tc_bit_set",
+            "result": { ...TCP 的完整结果... },
+            "resolved": True,          # TCP 是否给出了结论
+        }
+      }
+
+  不重试会造成测量失真：TC=1 时 UDP 只返回部分记录，下游会把
+  "答案被截断" 误读成 "没有答案"。
 
   真正的编程错误 (如 qtype 不认识) 仍会抛异常。
   """
@@ -114,11 +209,14 @@ def probe_dns(domain: str,
   family = socket.AF_INET6 if ":" in resolver_ip else socket.AF_INET
   sockaddr: Any
   if family == socket.AF_INET6:
-    sockaddr = (resolver_ip, 53, 0, 0)
+    sockaddr = (resolver_ip, port, 0, 0)
   else:
-    sockaddr = (resolver_ip, 53)
+    sockaddr = (resolver_ip, port)
 
   attempts: list[dict[str, Any]] = []
+  # 必须在循环外初始化：超时/格式错误会 continue 跳过赋值，
+  # 但结尾无条件读取它来附加到返回值。
+  tcp_info: dict[str, Any] | None = None
 
   for attempt_no in range(retries + 1):
     query_id = rng.getrandbits(16)
@@ -180,11 +278,18 @@ def probe_dns(domain: str,
     attempt["echo"] = _check_echo(msg, query_id, wire_name, qtype_code)
     attempts.append(attempt)
 
+    # TCP 回退：UDP 响应被截断时，用 TCP 重查以拿到完整答案。
+    if tcp_fallback and msg.tc:
+      tcp_info = _do_tcp_fallback(resolver_ip, query, timeout,
+                                  query_id, wire_name, qtype_code,
+                                  udp_answer_count=len(msg.answers),
+                                  port=port)
+
     # 收到结构合法的响应就停止重试。即使 rcode 是 SERVFAIL/REFUSED ——
     # 那是解析器给我们的真实回答，不是"需要重试的失败"。
     break
 
-  return {
+  result = {
       "resolver_ip": resolver_ip,
       "family": "ipv6" if family == socket.AF_INET6 else "ipv4",
       "qtype": qtype_upper,
@@ -193,6 +298,48 @@ def probe_dns(domain: str,
       "attempts": attempts,
       "outcome": attempts[-1]["outcome"] if attempts else "no_attempt",
   }
+  if tcp_info is not None:
+    result["tcp_fallback"] = tcp_info
+  return result
+
+
+def _do_tcp_fallback(resolver_ip: str,
+                     query: bytes,
+                     timeout: float,
+                     query_id: int,
+                     wire_name: str,
+                     qtype_code: int,
+                     *,
+                     udp_answer_count: int,
+                     port: int = 53) -> dict[str, Any]:
+  """执行 TCP 回退并封装结果。
+
+  诚实要点：无论 TCP 成功与否，都记录 `resolved` 与失败原因。
+  TCP 失败不能掩盖 —— 它意味着"我们知道答案被截断了，但没能拿到完整的"，
+  这与"答案本来就短"是不同的事实。
+  """
+  tcp = query_tcp(resolver_ip, query, timeout=timeout, port=port)
+  info: dict[str, Any] = {
+      "triggered": True,
+      "trigger_reason": "tc_bit_set",
+      "udp_answer_count": udp_answer_count,
+      "result": tcp,
+      "resolved": False,
+  }
+
+  if tcp.get("outcome") == "response":
+    response = tcp.get("response") or {}
+    answers = response.get("answers") or []
+    tcp_answer_count = sum(
+        1 for rr in answers if rr.get("type") in ("A", "AAAA"))
+    info["resolved"] = True
+    info["tcp_answer_count"] = tcp_answer_count
+    info["answer_grew"] = tcp_answer_count > udp_answer_count
+    info["echo"] = _check_echo_from_dict(response, query_id, wire_name,
+                                         qtype_code)
+  else:
+    info["failure_outcome"] = tcp.get("outcome")
+  return info
 
 
 def _sha256(data: bytes) -> str:
@@ -249,4 +396,28 @@ def _check_echo(msg: dns_wire.DNSMessage, query_id: int, wire_name: str,
       "case_folded": (echoed_name or "").lower() == wire_name.lower()
       and not name_match,
       "question_count": len(msg.question),
+  }
+
+
+def _check_echo_from_dict(response: dict[str, Any], query_id: int,
+                          wire_name: str,
+                          qtype_code: int) -> dict[str, Any]:
+  """与 `_check_echo` 等价，但输入是已序列化的响应 dict。
+
+  TCP 回退拿到的是 `_message_to_dict()` 的产物，无法再拿到 DNSMessage
+  对象，因此需要这个 dict 版本。字段语义必须与 `_check_echo` 完全一致。
+  """
+  question = response.get("question") or []
+  echoed_name = question[0].get("name") if question else None
+  echoed_type = question[0].get("type_code") if question else None
+
+  name_match = echoed_name == wire_name
+  return {
+      "id_match": response.get("id") == query_id,
+      "name_match": name_match,
+      "type_match": echoed_type == qtype_code,
+      "qname_echoed": echoed_name,
+      "case_folded": (echoed_name or "").lower() == wire_name.lower()
+      and not name_match,
+      "question_count": len(question),
   }

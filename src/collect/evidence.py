@@ -134,6 +134,18 @@ class Observation:
   echo: dict[str, Any]
   attempts: int
   total_ms: float | None
+  # TCP 回退信息。存在即说明 UDP 响应被截断过。
+  tcp_fallback: dict[str, Any] = field(default_factory=dict)
+
+  @property
+  def truncated(self) -> bool:
+    """UDP 响应是否设置了 TC 位。"""
+    return bool(self.tcp_fallback.get("triggered"))
+
+  @property
+  def truncation_resolved(self) -> bool:
+    """截断后是否成功用 TCP 拿到了完整答案。"""
+    return bool(self.tcp_fallback.get("resolved"))
 
   def answer_ips(self) -> list[str]:
     return [
@@ -188,6 +200,7 @@ def observations_from_records(
             echo=last.get("echo") or {},
             attempts=len(attempts),
             total_ms=last.get("total_ms"),
+            tcp_fallback=probe.get("tcp_fallback") or {},
         ))
   return out
 
@@ -495,12 +508,73 @@ def rule_r7_temporal_instability(
   return signals
 
 
+def rule_r8_truncation(obs: Observation) -> Signal | None:
+  """R8: UDP 响应被截断 (TC=1)。
+
+  这是**数据完整性**信号，不是污染证据：
+    - 若 TCP 回退成功拿到完整答案 → 记录为 info，说明已修正
+    - 若 TCP 回退也失败 → 记录为 low，说明这条观测的答案集合不完整，
+      下游不应把它当作"没有答案"
+
+  为什么必须显式记录：TC=1 时 UDP 只返回部分记录。如果不标注，
+  下游会把"答案被截断"误读成"没有这个记录"，从而产生假阳性
+  （例如把真实的 A 记录缺失误判为污染性 NXDOMAIN/NoAnswer）。
+  """
+  if not obs.truncated:
+    return None
+
+  resolved = obs.truncation_resolved
+  tcp_answers = obs.tcp_fallback.get("tcp_answer_count")
+  udp_answers = obs.tcp_fallback.get("udp_answer_count")
+  failure = obs.tcp_fallback.get("failure_outcome")
+
+  if resolved:
+    return Signal(
+        rule="R8.truncation_resolved",
+        severity="info",
+        confidence="high",
+        domain=obs.domain,
+        qtype=obs.qtype,
+        resolver=obs.resolver_ip,
+        summary="UDP 响应被截断，TCP 回退已取得完整答案",
+        evidence={
+            "udp_answer_count": udp_answers,
+            "tcp_answer_count": tcp_answers,
+            "answer_grew": obs.tcp_fallback.get("answer_grew"),
+        },
+        limitations=[
+            "截断本身是正常协议行为（响应超出 EDNS 缓冲区或路径 MTU）",
+            "记录此信号是为了防止把不完整答案误读为无答案",
+        ],
+    )
+
+  return Signal(
+      rule="R8.truncation_unresolved",
+      severity="low",
+      confidence="high",
+      domain=obs.domain,
+      qtype=obs.qtype,
+      resolver=obs.resolver_ip,
+      summary="UDP 响应被截断，且 TCP 回退未取得答案",
+      evidence={
+          "udp_answer_count": udp_answers,
+          "tcp_failure": failure,
+      },
+      limitations=[
+          "这条观测的答案集合不完整，不能据此判断记录是否存在",
+          "TCP 失败可能因为解析器不支持 TCP、被中间盒阻断，或超时",
+          "不代表污染：截断与审查无因果关系",
+      ],
+  )
+
+
 DEFAULT_RULES = (
     rule_r1_answer_divergence,
     rule_r2_link_local_answer,
     rule_r3_echo_mismatch,
     rule_r4_servfail_cluster,
     rule_r5_unreachable,
+    rule_r8_truncation,
 )
 
 

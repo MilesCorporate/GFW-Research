@@ -1,6 +1,7 @@
 import matplotlib
 import numpy as np
 import os
+from pathlib import Path
 import networkx as nx
 import logging
 import multiprocessing
@@ -32,6 +33,69 @@ adc_db_2024_Nov_GFWL = MongoDBHandler(
 def ensure_folder_exists(folder):
   if not os.path.exists(folder):
     os.makedirs(folder)
+
+
+def _to_bool(value):
+  """把 Mongo 里的布尔字段转成真正的 bool；无法判断时返回 None。
+
+  数据来自 CSV，因此 'True'/'False' 是字符串而非布尔。
+  """
+  if isinstance(value, bool):
+    return value
+  if value is None:
+    return None
+  text = str(value).strip().lower()
+  if text in ("true", "1", "yes", "y", "t"):
+    return True
+  if text in ("false", "0", "no", "n", "f"):
+    return False
+  return None
+
+
+def _separate_overlapping(pos: dict[str, tuple[float, float]],
+                          min_distance: float = 20,
+                          step: float = 15) -> dict[str, tuple[float, float]]:
+  """把坐标过近的节点水平铺开。
+
+  原实现是 O(n^2) 双重循环，且两段赋值互相覆盖：x 方向的位移被随后的
+  y 方向赋值完全丢弃（第一段是纯无效功）；还在遍历中修改同一个 dict。
+
+  这里用空间网格（cell = min_distance）做邻域查询，复杂度接近 O(n)：
+  每个节点只与相邻 9 个格子里的已放置节点比较。
+  """
+  if not pos:
+    return {}
+
+  cell = max(min_distance, 1.0)
+  grid: dict[tuple[int, int], list[tuple[float, float]]] = {}
+  result: dict[str, tuple[float, float]] = {}
+
+  def neighbors(x: float, y: float) -> list[tuple[float, float]]:
+    cx, cy = int(x // cell), int(y // cell)
+    out: list[tuple[float, float]] = []
+    for dx in (-1, 0, 1):
+      for dy in (-1, 0, 1):
+        out.extend(grid.get((cx + dx, cy + dy), ()))
+    return out
+
+  def too_close(x: float, y: float, points) -> bool:
+    for px, py in points:
+      if abs(x - px) < min_distance and abs(y - py) < min_distance:
+        return True
+    return False
+
+  # 稳定顺序保证可复现
+  for node in sorted(pos):
+    x, y = pos[node]
+    guard = 0
+    while too_close(x, y, neighbors(x, y)):
+      x += step
+      guard += 1
+      if guard > 10_000:  # 病态输入保护
+        break
+    result[node] = (x, y)
+    grid.setdefault((int(x // cell), int(y // cell)), []).append((x, y))
+  return result
 
 
 def ip_hops_core_path(destination_db,
@@ -125,22 +189,12 @@ def ip_hops_core_path(destination_db,
     if node not in pos:
       pos[node] = (0, 0)
 
-  def is_too_close(pos1, pos2, min_distance=20):
-    return abs(pos1[0] -
-               pos2[0]) < min_distance and abs(pos1[1] -
-                                               pos2[1]) < min_distance
-
-  for node1, pos1 in pos.items():
-    for node2, pos2 in pos.items():
-      if node1 != node2 and is_too_close(pos1, pos2):
-        if pos1[0] <= pos2[0]:
-          pos[node2] = (pos2[0] + 15, pos2[1])
-        else:
-          pos[node2] = (pos2[0] - 15, pos2[1])
-        if pos1[1] <= pos2[1]:
-          pos[node2] = (pos2[0], pos2[1] + 15)
-        else:
-          pos[node2] = (pos2[0], pos2[1] - 15)
+  # 修复: 原实现是 O(n^2) 双重循环，且两段 if 都写 pos[node2]，
+  # x 方向的位移被 y 方向赋值完全覆盖（第一段是纯无效功）；同时
+  # 在遍历中修改 dict 会在不同 Python 版本下引发
+  # "dictionary changed size during iteration"。
+  # 改为：一次遍历收集重合节点，按序号水平铺开，复杂度 O(n)。
+  pos = _separate_overlapping(pos)
 
   plt.figure(figsize=(20, 7))
   nx.draw_networkx_nodes(subG,
@@ -305,14 +359,28 @@ def plot_rst_detect(destination_db, output_folder):
   rst_detected = 0
   not_detected = 0
   occured = 0
+  unknown = 0
   for doc in cursor:
     rst_values = doc.get('rst_detected') or doc.get('RST Detected')
-    if not rst_values or all(val is False for val in rst_values):
+    # 修复: 原代码用 `val is False` / `val is True`。Mongo 里这些值实际是
+    # 字符串 'True'/'False'（来自 CSV 原样写入），`'False' is False` 恒为
+    # False，于是所有文档都落进 "Occured" 分支，饼图完全失真。
+    bools = [_to_bool(v) for v in (rst_values or [])]
+    bools = [b for b in bools if b is not None]
+    if not bools:
+      if rst_values:
+        unknown += 1
+      else:
+        not_detected += 1
+    elif all(b is False for b in bools):
       not_detected += 1
-    elif all(val is True for val in rst_values):
+    elif all(b is True for b in bools):
       rst_detected += 1
     else:
       occured += 1
+
+  if unknown:
+    logger.warning(f"RST: {unknown} 篇文档的 rst_detected 无法解析为布尔值")
 
   plt.figure(figsize=(8, 8))
   plt.pie([rst_detected, not_detected, occured],
@@ -344,10 +412,8 @@ def plot_rst_detect(destination_db, output_folder):
 
 
 if __name__ == '__main__':
-  if os.name == 'posix':
-    output_folder = '/home/lhengyi/Developer/GFW-Research/Pic'
-  else:
-    output_folder = 'D:\\Developer\\SourceRepo\\GFW-Research\\Pic'
+  # 用项目根相对定位，避免硬编码某个用户的绝对路径
+  output_folder = Path(__file__).resolve().parents[3] / 'Pic'
 
   subfolders = ['2024-9', '2024-11', '2025-1']
   for subfolder in subfolders:
