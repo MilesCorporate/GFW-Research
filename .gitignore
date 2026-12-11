@@ -95,3 +95,8 @@ Research/
 /Lib/AfterDomainChange/China-Mobile/Error/
 /Lib/AfterDomainChange/China-Mobile/DNSPoisoning/*.csv
 /Pic/**/*.png
+
+# --- Lib/ 原始测量数据（通过 7z 归档分发，不入库）---
+/Lib/AfterDomainChange/
+/Lib/BeforeDomainChange/
+/Lib/*.7z
