@@ -76,14 +76,27 @@ data/                         # 采集输出（gitignored）
 
 ## 📦 依赖
 
+**核心三层（`collect` / `calibrate` / `ingest`）只依赖 Python 标准库**，
+不需要安装任何第三方包：
+
+```bash
+export PYTHONPATH=src
+python -m collect.collect_dns --dry-run --limit 10   # 直接可跑
+```
+
+这一点已用零依赖的纯净 venv 实测验证（17 个核心模块全部可导入）。
+
+第三方依赖只服务于**历史数据分析与绘图**：
+
 ```bash
 python -m venv .venv
 source .venv/bin/activate        # Windows: .venv\Scripts\activate
-
-# 采集 + 校准层：不需要任何第三方包
-# 只有入库（MongoDB）和绘图需要：
 pip install -r requirements.txt
 ```
+
+依赖清单由 `pip-compile` 从 `requirements.in` 生成，当前
+**已知漏洞数为 0**。维护方法与升级验证流程见
+[`docs/DEPENDENCIES.md`](docs/DEPENDENCIES.md)。
 
 ---
 
@@ -252,12 +265,14 @@ python -m collect.collect_dns --engine threads   # 对照 / 调试
 | `gc.collect()` 每 1000 条 | `Database_Table_Merge.py` | 每 100,000 条，915x |
 | `max(CPU_CORES*2, 128)` 应为上限 | `Database_Table_Merge.py` | `min(CPU_CORES, 16)` |
 | 硬编码 `/home/...`、`E:\...` 路径 | 多处 | 全部改为项目根相对定位 |
+| 依赖存在 126 个已知漏洞（含 6 critical） | `requirements.txt` | 升级至 0 漏洞，见 [`docs/DEPENDENCIES.md`](docs/DEPENDENCIES.md) |
+| `dnspython` 声明为依赖但代码从未使用 | `requirements.in` | 移除直接声明（仍作 pymongo 传递依赖）|
 
 ### 仍存在
 
 | 严重度 | 问题 | 位置 |
 |---|---|---|
-| 高 | 仓库追踪 2.2 GB 原始数据（909 文件） | 见 [`docs/DATA_POLICY.md`](docs/DATA_POLICY.md) |
+| — | ~~仓库追踪 2.2 GB 原始数据~~ | 已解决：降至 1.4 MB，见 [`docs/DATA_POLICY.md`](docs/DATA_POLICY.md) |
 | 中 | `scapy`/`tracert` 探测仅 Windows 可用 | `scripts/GFW_Location_IPBlocking.py` |
 | 中 | 部分历史脚本仍依赖 MongoDB 才能跑 | `Database/`、`scripts/` |
 | 低 | 采集点单一（当前在新加坡），无法代表中国本地视角 | 见下方「诚实性边界」|
@@ -382,7 +397,8 @@ python3 -m unittest discover -s tests -p "test_*.py"
 - [ ] 未连接 socket / 抓包以观测第三方注入包的源地址
 - [ ] EDNS Client Subnet 探测，排除 GeoDNS 混淆
 - [ ] 多采集点基准合并（需境内机器配合）
-- [ ] 仓库瘦身：原始数据移出 Git 历史（见 `docs/DATA_POLICY.md`）
+- [x] 仓库瘦身：原始数据移出 Git 历史（2.2 GB → 1.4 MB）
+- [x] 依赖安全：126 个漏洞 → 0
 - [ ] BGP 异常关联
 
 ---

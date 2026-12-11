@@ -1,25 +1,30 @@
-# For mapping the location of the IP address
-geoip2
+# GFW-Research 依赖清单
+#
+# 注意：src/collect/、src/calibrate/、src/ingest/ 三层只依赖 Python 标准库，
+# 不需要安装这里的任何包。下列依赖只服务于历史分析与绘图模块。
+#
+# 用 pip-compile 生成锁定文件：
+#   pip-compile requirements.in
 
-# For the web service
-requests
-dnspython
+# —— 历史分析 / 绘图 ——
+matplotlib      # 图表
+networkx        # 路径图
+scipy           # 统计
+tqdm            # 进度条
 
-#dumping the data
-pymongo
+# —— 数据入库 ——
+pymongo         # MongoDB
 
-#check TCP RST
+# —— 归档 ——
+py7zr           # 读写 .7z
+
+# —— IP 定位（legacy 脚本）——
+geoip2          # GeoLite2 城市库
+
+# —— TCP RST 检测（legacy，仅 Windows）——
 scapy
 
-# Progress Bar
-tqdm
-
-# drawing the graph
-matplotlib
-
-# zip the file
-py7zr
-
-# Network graph
-networkx
-scipy
+# 说明：dnspython 已移除。
+# 采集层 (src/collect/dns_wire.py) 用标准库自行实现 DNS 报文编解码，
+# 目的是保留原始证据（事务 ID、0x20 大小写回显、逐 RR 的 TTL 等），
+# dnspython 的抽象会丢掉这些字段。代码中没有任何地方 import dnspython。
