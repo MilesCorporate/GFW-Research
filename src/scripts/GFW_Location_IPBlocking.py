@@ -59,18 +59,41 @@ def check_domain_exists(domain: str) -> bool:
 
 
 def get_dns_servers() -> list:
+  """读取 DNS 服务器清单。
+
+  修复: 原实现取 `parts[0]`，但 CSV 首列是 Region（值为 "Global"/"China"），
+  会把 "Global" 当成 DNS 服务器地址传给 traceroute。这里改为按列名定位
+  并校验确实是 IP 地址。
+  """
+  import csv as _csv
+  import ipaddress as _ipaddress
+
   print("读取DNS服务器列表")
   csv_file = os.path.join(os.path.dirname(__file__),
                           "../Import/dns_servers.csv")
   dns_servers = []
   try:
-    with open(csv_file, 'r') as file:
-      lines = file.readlines()[1:]  # Skip the header row
-      for line in lines:
-        parts = line.strip().split(',')
-        if len(parts) > 0:
-          # Assuming IPV4 is the first column or you need to find the correct column
-          dns_servers.append(parts[0])
+    with open(csv_file, 'r', encoding='utf-8-sig', newline='') as file:
+      reader = _csv.DictReader(file)
+      fields = {n.strip().lower(): n for n in (reader.fieldnames or [])}
+      col_v4 = fields.get('ipv4')
+      col_v6 = fields.get('ipv6')
+      if not col_v4 and not col_v6:
+        print(f"清单缺少 IPv4/IPv6 列: {reader.fieldnames}")
+        return dns_servers
+      for row in reader:
+        for col in (col_v4, col_v6):
+          if not col:
+            continue
+          value = (row.get(col) or "").strip()
+          if not value:
+            continue
+          try:
+            _ipaddress.ip_address(value)
+          except ValueError:
+            print(f"跳过非法地址 {value!r}（列 {col}）")
+            continue
+          dns_servers.append(value)
   except FileNotFoundError:
     print(f"文件未找到: {csv_file}")
   except Exception as e:

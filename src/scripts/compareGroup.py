@@ -140,14 +140,29 @@ def save_results(results: list, is_first_write=False) -> None:
 async def main():
   try:
     ipv4_dns_servers, ipv6_dns_servers = get_dns_servers()
-    file_path = os.path.join(
-        os.path.dirname(__file__),
-        '/home/lhengyi/Developer/GFW-Research/src/Import/domains_list.csv'
-    )
+    # 修复: 原来 os.path.join(dirname(__file__), '/home/...绝对路径...')
+    # 会被第二个参数完全覆盖，指向根本不存在的机器路径。
+    file_path = os.path.join(os.path.dirname(__file__),
+                             '../Import/domains_list.csv')
 
-    with open(file_path, 'r') as file:
-      reader = csv.reader(file)
-      domains = [row[0].strip() for row in reader]
+    # 修复: 原来用 csv.reader 不跳表头，会把字面量 "domain" 当成待查询域名。
+    domains = []
+    with open(file_path, 'r', encoding='utf-8-sig') as file:
+      reader = csv.DictReader(file)
+      if reader.fieldnames and 'domain' in reader.fieldnames:
+        for row in reader:
+          domain = (row.get('domain') or '').strip()
+          if domain:
+            domains.append(domain)
+      else:
+        # 无表头时退回按行读取，但跳过首行若其为字面量 "domain"
+        file.seek(0)
+        for i, line in enumerate(file):
+          value = line.strip().split(',')[0].strip()
+          if i == 0 and value.lower() == 'domain':
+            continue
+          if value:
+            domains.append(value)
 
     print(f"Checking {len(domains)} domains for DNS poisoning")
 

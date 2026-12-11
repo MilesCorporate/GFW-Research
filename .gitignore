@@ -308,3 +308,9 @@ __pycache__
 /Lib/Data-2025-1
 /src/Lib
 /Lib/CompareGroup
+
+# 采集层输出：观测数据体积大且随运行变化，不入库
+/data/*.jsonl
+/data/*.sqlite
+/data/*.sqlite-*
+/data/*.json
