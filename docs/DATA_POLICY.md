@@ -2,100 +2,76 @@
 
 ## 现状
 
-仓库当前追踪 **2.2 GB / 909 个文件**，其中绝大部分是原始测量数据：
+**Git 追踪的代码与文档约 1.4 MB（67 个文件）。** 原始测量数据与可重生成的图
+都不在版本库里，只存在于工作区：
 
-| 类别 | 体积 | 说明 |
-|---|---|---|
-| `ErrorDomains_*.txt` | 约 700 MB | 单文件 35–80 MB，是解析失败时的原始错误文本 |
-| `DNS_Checking_Result_*.csv` | 约 900 MB | 原始探测输出，单个 25 MB |
-| `Lib/*.7z` | 约 395 MB | 已压缩的历史数据集 |
-| `China-Mobile-Data-2025-latest.tar.gz` | 87 MB | 与 `Lib/China-Mobile.7z` 内容重叠 |
-| `Pic/**/*.png` | 约 60 MB | 316 张图，可由脚本重新生成 |
+| 目录 / 文件 | 体积 | 是否入库 | 说明 |
+|---|---|---|---|
+| `Lib/**` | 7.2 GB | 否 | 原始测量数据（含解压产物），通过 7z 归档分发 |
+| `Lib/*.7z` | 316 MB | 否 | 5 个归档包 |
+| `Lib/_extracted/` | 5.2 GB | 否 | 从归档解压出的工作副本，可随时删除重建 |
+| `Pic/**` | 88 MB | 否 | 318 张 PNG，由 `legacy/Database/Graph` 脚本生成 |
+| `data/baseline.json` | 4.6 MB | 否 | 校准基准产物，可用 `calibrate.build_baseline` 重建 |
+| `data/domains_raw/tranco.zip` | 9.2 MB | 否 | Tranco 榜单缓存，用 `--no-fetch` 复用 |
+| `data/*.jsonl` / `*.sqlite` | 随运行变化 | 否 | 采集输出与断点库 |
+| `China-Mobile-Data-2025-latest.tar.gz` | 87 MB | 否（`*.tar.gz`）| 早期数据归档，与 `Lib/China-Mobile.7z` 内容重叠 |
 
-这不是"仓库该有的样子"：克隆要拉 2.2 GB，而这些数据既不参与代码逻辑，
-也不参与测试。
+这些数据**既不参与代码逻辑，也不参与测试**。克隆仓库只需要 ~1.4 MB。
 
 ---
 
 ## 为什么不能只改 `.gitignore`
 
 `.gitignore` 只对**未追踪**的文件生效。已经在索引里的文件，
-即使写了忽略规则也会继续被追踪。所以必须：
+即使写了忽略规则也会继续被追踪。历史上这个仓库曾经追踪过 2.2 GB 原始数据，
+移除时用了 `git rm --cached`（保留本地文件）。
+
+当前 `.gitignore` 已覆盖上述全部路径。**新加入的数据文件不会进入版本库**，
+无需额外操作。
+
+如果你发现某个数据文件仍被追踪：
 
 ```bash
-git rm --cached <path>      # 从索引移除，保留本地文件
+git ls-files Lib Pic data          # 检查是否有残留
+git rm -r --cached Lib Pic data    # 从索引移除，保留本地文件
 ```
 
 ---
 
-## 建议的分层策略
+## 数据分层
 
-数据分三类，处理方式不同：
+### 1. 原始采集数据 —— 不入库
 
-### 1. 原始采集数据 —— 移出仓库
+`Lib/**` 下的一切。这些是**输入**，不是产物：体积大、不会变、不该随代码演进。
+分发方式见下方「数据分发」。
 
-`Lib/**/*.csv`、`ErrorDomains_*.txt`、压缩包。
+### 2. 可再生成的产物 —— 不入库
 
-这些是**输入**，不是产物。体积大、不会变、也不该随代码演进。
-建议用对象存储或 Git LFS 分发。
-
-### 2. 可再生成的图 —— 移出仓库
-
-`Pic/**/*.png`。图由 `Database/Graph/*.py` 从数据生成，
-把生成物入库会让"图与代码不一致"难以发现。
+- `Pic/**/*.png`：由 `legacy/Database/Graph/*.py` 从数据生成。
+  把生成物入库会让"图与代码不一致"难以发现。
+- `data/baseline.json`：由 `calibrate.build_baseline` 从实测生成。
+  入库会把某一次机器、某一时刻的结果固化成"事实"。
 
 ### 3. 必须入库的 —— 保留
 
-- 所有 `*.py`、`*.md`、`*.json`（配置与清单）
-- `src/Import/domains_list.json`（2.1 MB，带元数据，是采集输入的一部分）
-- `src/Import/dns_servers.csv`、`CorrectIPResult.csv`（小样本参照）
-- `tests/`（离线测试，不依赖大数据）
+- 所有 `*.py`、`*.md`、配置文件
+- `src/Import/domains_list.csv`（种子清单，130 KB）
+- `src/Import/dns_servers.csv`（35 个解析器，1.6 KB）
+- `src/Import/CorrectIPResult.csv`（弱基线，700 KB）
+- `tests/`（离线，不依赖大数据）
+
+判断标准：**这份文件丢了，能不能从代码 + 公开数据源重建？**
+能重建的就不入库。
 
 ---
 
-## 执行步骤（需要显式授权）
+## 数据分发
 
-> 这些操作会改写 Git 索引。**没有授权不要执行。**
-
-### 第一步：停止追踪大数据，保留本地文件
-
-```bash
-# 原始数据
-git rm -r --cached Lib/AfterDomainChange/China-Mobile/Error
-git rm -r --cached Lib/AfterDomainChange/China-Mobile/DNSPoisoning
-git rm -r --cached Lib/Data-2024-11.7z Lib/Data-2025-1.7z Lib/Data-2025-2.7z
-git rm -r --cached Lib/China-Mobile.7z Lib/CompareGroup.7z
-git rm --cached China-Mobile-Data-2025-latest.tar.gz
-
-# 可再生成的图
-git rm -r --cached Pic
-
-git commit -m "chore: stop tracking raw datasets and generated plots"
-```
-
-这一步不会删除任何本地文件，只是让它们不再进入版本库。
-
-### 第二步（可选）：清理历史中的大文件
-
-第一步只影响**今后**的提交，历史的 2.2 GB 仍在 `.git` 里。
-若要让克隆变小，需要重写历史：
-
-```bash
-# 需要 git-filter-repo（比 filter-branch 快且安全）
-pip install git-filter-repo
-git filter-repo --strip-blobs-bigger-than 5M
-```
-
-⚠️ **这会改写所有提交哈希**。如果有协作者或已发布的分支，
-必须提前协调。私有仓库、单人维护时风险可控。
-
-### 第三步：建立数据分发方式
-
-任选其一：
+原始数据不在仓库里，需要单独获取。推荐的三种方式：
 
 - **对象存储**（S3/R2/OSS）+ README 里放下载脚本
-- **Git LFS**（`git lfs track "Lib/**/*.7z"`）—— 保留版本化但不占用主仓库
-- **DVC** —— 适合需要数据版本与代码提交关联的场景
+- **Git LFS**（`git lfs track "Lib/**/*.7z"`）—— 版本化但不占主仓库
+- **DVC** —— 适合需要把数据版本与代码提交关联的场景
 
 对小规模研究项目，**对象存储 + 校验和清单**通常最省事：
 
@@ -104,29 +80,33 @@ git filter-repo --strip-blobs-bigger-than 5M
 find Lib -name "*.7z" -exec sha256sum {} \; > data/CHECKSUMS.sha256
 ```
 
+拿到数据后放到 `Lib/` 下即可，`ingest` 会按目录结构自动识别数据源。
+
+---
+
+## 清理历史中的大文件（需要显式授权）
+
+当前追踪体积已经很小，**这一步通常不再需要**。
+只有当你想让 `.git` 本身变小（例如要公开镜像仓库）时才需要重写历史。
+
+```bash
+# 需要 git-filter-repo（比 filter-branch 快且安全）
+pip install git-filter-repo
+git filter-repo --strip-blobs-bigger-than 5M
+```
+
+⚠️ **这会改写所有提交哈希**。如果有协作者或已发布的分支，必须提前协调。
+私有仓库、单人维护时风险可控。
+
 ---
 
 ## 对新代码的约束
 
 `src/collect/`、`src/calibrate/`、`src/ingest/` 三层**不依赖任何大数据文件**：
 
-- 采集层只依赖 `src/Import/` 里的清单（< 5 MB）
+- 采集层只依赖 `src/Import/` 里的清单（< 1 MB）
 - 测试全部离线、不需要原始数据集
 - 入库层读取 `Lib/` 下的 CSV，但只做流式读取，不复制数据
 
-因此即使把 `Lib/` 完全移出仓库，新代码仍然完整可用 —— 只是无法重跑历史入库。
-
----
-
-## 当前 `.gitignore` 覆盖范围
-
-```
-/data/*.jsonl, *.json, *.sqlite    # 采集输出
-/Lib/_extracted/                   # 7z 解压产物
-/Lib/Data-2024-11/ 等              # 已解压数据集
-*.tar.gz                           # 归档（对未追踪文件生效）
-.venv/, __pycache__/               # 环境与字节码
-```
-
-未覆盖但已追踪的：`Lib/**/*.csv`、`ErrorDomains_*.txt`、`Pic/**/*.png`
-—— 这些需要按上面的步骤显式 `git rm --cached`。
+因此即使把 `Lib/` 完全移出工作区，新代码仍然完整可用 —— 只是无法重跑历史入库。
+这一点有测试保障：`tests/` 全部不触碰 `Lib/`。

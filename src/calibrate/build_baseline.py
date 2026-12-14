@@ -39,9 +39,8 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import statistics
 import sys
-from collections import Counter, defaultdict
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -53,56 +52,15 @@ from collect.inventory import Resolver, load_inventory
 
 BASELINE_SCHEMA = "calibration.baseline.v1"
 
-# 基准里出现的这些地址**不能**当作"真实答案"。
-# 它们是有意义的信号（黑洞/环回/内网），必须单独标注，
-# 绝不能混进 consensus 当作可信基线。
-_NON_PUBLIC_NETWORKS = (
-    "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8",
-    "169.254.0.0/16", "172.16.0.0/12", "192.0.0.0/24", "192.168.0.0/16",
-    "198.18.0.0/15", "224.0.0.0/4", "240.0.0.0/4",
-    "::/128", "::1/128", "fc00::/7", "fe80::/10", "ff00::/8",
+# IP 分类统一走 collect.addressing —— 全仓库单一事实来源。
+# 早期本模块自带一份保留段列表，比 evidence.py 少了 RFC 5737 的
+# 192.0.2.0/24、198.51.100.0/24、203.0.113.0/24 和 2001:db8::/32。
+# 后果：返回文档段的解析器会被判为 public，从而**混进 consensus
+# 被当作可信真值**，而 R2 又把同样的地址判为 reserved。
+from collect.addressing import (  # noqa: E402
+    classify_address as classify_ip,
+    split_public,
 )
-
-
-def classify_ip(value: str) -> str:
-    """把 IP 分为 public / blackhole / loopback / private / reserved / invalid。
-
-    `blackhole` 单列是因为 0.0.0.0 / :: 在审查语境下是**阻断信号**
-    （DNS 黑洞），与普通的保留段语义不同。
-    """
-    from ipaddress import ip_address, ip_network
-
-    try:
-        addr = ip_address(value)
-    except ValueError:
-        return "invalid"
-    if addr.is_unspecified:
-        return "blackhole"
-    if addr.is_loopback:
-        return "loopback"
-    for net_str in _NON_PUBLIC_NETWORKS:
-        net = ip_network(net_str)
-        if addr.version != net.version:
-            continue
-        if addr in net:
-            return "private" if addr.is_private else "reserved"
-    return "public"
-
-
-def split_public(values: list[str]) -> tuple[list[str], list[dict[str, str]]]:
-    """把地址列表拆成 (公网地址, 非公网地址+分类)。
-
-    非公网地址不是"脏数据"，而是需要被显式引用为信号的观测结果。
-    """
-    public: list[str] = []
-    flagged: list[dict[str, str]] = []
-    for value in values:
-        kind = classify_ip(value)
-        if kind == "public":
-            public.append(value)
-        else:
-            flagged.append({"ip": value, "class": kind})
-    return public, flagged
 
 # 被视为"境外可信视角"的区域。中国区解析器在境外采集点访问，
 # 得到的是"该解析器在境外看到的答案"，不是"中国用户看到的答案" ——
@@ -219,6 +177,34 @@ def sha256_of(path: Path) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _effective_answers(probe: dict[str, Any]) -> tuple[list[dict[str, Any]],
+                                                         str]:
+  """取这次探测的"有效答案集"，返回 (answers, "tcp"|"udp")。
+
+  与 `collect.evidence.Observation.effective_answers` 的判定保持一致：
+  只有 TCP 回退**真的**拿到 NOERROR + A/AAAA 记录时才算 resolved。
+  这里不直接 import evidence 是为了避免 calibrate → collect 的反向依赖
+  继续扩大，但判定语义必须一致（有测试锁定，见 test_calibrate）。
+
+  注意：`tcp_fallback.resolved` 这个字段本身不足以判断 —— TCP 也可能
+  返回 SERVFAIL 或空答案。必须检查 result.response 的 rcode 与 answers。
+  """
+  tcp = probe.get("tcp_fallback") or {}
+  if tcp.get("triggered") and tcp.get("resolved"):
+    result = tcp.get("result") or {}
+    if result.get("outcome") == "response":
+      response = result.get("response") or {}
+      if response.get("rcode") == 0:
+        answers = response.get("answers") or []
+        if any(rr.get("type") in ("A", "AAAA") for rr in answers):
+          return answers, "tcp"
+
+  attempts = probe.get("attempts") or []
+  last = attempts[-1] if attempts else {}
+  response = last.get("response") or {}
+  return response.get("answers") or [], "udp"
+
+
 def collect_answers(domains: list[str],
                     qtypes: list[str],
                     resolvers: list[Resolver],
@@ -246,20 +232,27 @@ def collect_answers(domains: list[str],
     except Exception as exc:  # noqa: BLE001
       return domain, qtype, resolver.primary, {
           "error": f"{type(exc).__name__}: {exc}"[:300]}
+
+    # 复用 evidence 层的"有效答案集"逻辑：TCP 回退成功时用 TCP 的
+    # 完整答案，否则用 UDP 的（可能不完整）答案。
+    # 早期实现一律读 attempts[-1] 的 UDP 答案，导致基准本身系统性
+    # 缺少记录 —— 而基准是判定"异常"的尺子，尺子短了就全是异常。
+    answers, answer_source = _effective_answers(probe)
+
+    ips = [
+        rr["data"] for rr in answers
+        if rr.get("type") in ("A", "AAAA") and isinstance(rr.get("data"), str)
+    ]
+    ttls = [rr["ttl"] for rr in answers if isinstance(rr.get("ttl"), int)]
     attempts = probe.get("attempts") or []
     last = attempts[-1] if attempts else {}
     response = last.get("response") or {}
-    ips = [
-        rr["data"] for rr in (response.get("answers") or [])
-        if rr.get("type") in ("A", "AAAA") and isinstance(rr.get("data"), str)
-    ]
-    ttls = [rr["ttl"] for rr in (response.get("answers") or [])
-            if isinstance(rr.get("ttl"), int)]
     return domain, qtype, resolver.primary, {
         "ips": ips,
         "rcode": response.get("rcode_name") or probe.get("outcome"),
         "ttl": ttls,
         "ms": last.get("total_ms"),
+        "answer_source": answer_source,
     }
 
   done = 0
@@ -416,8 +409,12 @@ def build_baseline(answers: Iterable[DomainAnswer],
     flagged = [{"scope": "global", **item} for item in global_flagged] + \
               [{"scope": "china", **item} for item in china_flagged]
 
-    gq = answer.consensus_quality(global_support, global_total)
-    cq = answer.consensus_quality(china_support, china_total)
+    # min_global_support 是"境外共识至少需要几个解析器支持"的门槛。
+    # 早期它只是被原样写回 parameters，从未参与任何判定 —— 死参数。
+    gq = answer.consensus_quality(global_support, global_total,
+                                  min_support=min_global_support)
+    cq = answer.consensus_quality(china_support, china_total,
+                                  min_support=min_global_support)
 
     # 支持度不足的"共识"不能当作真值。降级为 low_support，
     # 下游必须自行决定是否采用。
@@ -442,15 +439,15 @@ def build_baseline(answers: Iterable[DomainAnswer],
         "global_view_source": global_view_src,
         "global_consensus_public": global_public,
         "global_support": f"{global_support}/{global_total}",
-        "global_quality": answer.consensus_quality(global_support,
-                                                   global_total),
+        "global_quality": answer.consensus_quality(
+            global_support, global_total, min_support=min_global_support),
         "china_consensus": sorted(china_ips),
         "china_view": sorted(china_view),
         "china_view_source": china_view_src,
         "china_consensus_public": china_public,
         "china_support": f"{china_support}/{china_total}",
-        "china_quality": answer.consensus_quality(china_support,
-                                                  china_total),
+        "china_quality": answer.consensus_quality(
+            china_support, china_total, min_support=min_global_support),
         "non_public_addresses": flagged,
         "resolvers": {
             ip: {
@@ -556,17 +553,16 @@ def main(argv: list[str] | None = None) -> int:
   args = build_parser().parse_args(argv)
   root = (args.root or Path(__file__).resolve().parents[2]).resolve()
 
-  # 优先用新的 JSON 列表（带元数据），回退到旧 CSV
-  default_json = root / "src" / "Import" / "domains_list.json"
-  default_csv = root / "src" / "Import" / "domains_list.csv"
+  # 优先用 calibrate.domains 生成的 JSON（data/ 下），回退到仓库内置 CSV。
+  # 走 collect.config 的同一套解析规则，避免两处默认值漂移。
+  from collect.config import CALIBRATED_DOMAINS, RESOLVERS, SEED_DOMAINS
+
   if args.domains:
     domains_file = args.domains
-  elif default_json.exists():
-    domains_file = default_json
   else:
-    domains_file = default_csv
-  resolvers_file = (args.resolvers or root / "src" / "Import" /
-                    "dns_servers.csv")
+    calibrated = root / CALIBRATED_DOMAINS
+    domains_file = calibrated if calibrated.exists() else root / SEED_DOMAINS
+  resolvers_file = (args.resolvers or root / RESOLVERS)
 
   inventory = load_inventory(domains_file, resolvers_file)
   resolvers = inventory.resolvers

@@ -104,6 +104,10 @@ def download_tranco(dest: Path | None = None) -> list[tuple[int, str]]:
   """下载并解析 Tranco top-1m。
 
   返回 [(rank, domain)]，已按 rank 升序。
+
+  这是本仓库**唯一**会主动联网获取输入的函数。离线环境下请改用
+  `--no-fetch`，它会从 `--cache` 指定的本地 zip 读取。
+  下载失败会原样抛出 URLError，不会静默回退到旧数据。
   """
   req = urllib.request.Request(TRANCO_URL,
                                headers={"User-Agent": "GFW-Research/1.0"})
@@ -179,8 +183,7 @@ def build_list(tranco_rows: list[tuple[int, str]],
                *,
                target: int = DEFAULT_TARGET,
                exclude: set[str] | None = None,
-               min_rank: int = 1,
-               require_resolvable_hint: bool = True) -> dict[str, Any]:
+               min_rank: int = 1) -> dict[str, Any]:
   """从 Tranco 构建域名列表。
 
   `exclude` 用于剔除已知坏域名（上一版列表里的构造域名等）。
@@ -247,11 +250,6 @@ def load_list(path: Path) -> list[dict[str, Any]]:
   return data["domains"]
 
 
-def iter_domains(path: Path) -> Iterable[str]:
-  for entry in load_list(path):
-    yield entry["domain"]
-
-
 # ---------------------------------------------------------------------------
 # 已知坏域名
 # ---------------------------------------------------------------------------
@@ -309,14 +307,18 @@ def build_parser():
   import argparse
 
   p = argparse.ArgumentParser(
-      prog="build_domain_list",
+      prog="calibrate.domains",
       description="构建带元数据的域名列表（JSON）")
   p.add_argument("--out", type=Path,
-                 default=Path("src/Import/domains_list.json"))
+                 default=Path("data/domains_list.json"),
+                 help="输出路径，默认 data/domains_list.json"
+                      "（采集层会自动优先使用它）")
   p.add_argument("--target", type=int, default=DEFAULT_TARGET)
-  p.add_argument("--cache", type=Path, default=Path("data/domains_raw/tranco.zip"))
+  p.add_argument("--cache", type=Path,
+                 default=Path("data/domains_raw/tranco.zip"),
+                 help="Tranco 榜单缓存，--no-fetch 时从这里读")
   p.add_argument("--no-fetch", action="store_true",
-                 help="使用本地缓存而不下载")
+                 help="不联网，使用本地缓存")
   p.add_argument("--exclude-old", type=Path, default=None,
                  help="把旧列表里的坏域名也排除掉")
   return p

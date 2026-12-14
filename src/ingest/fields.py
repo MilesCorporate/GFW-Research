@@ -216,6 +216,27 @@ def normalize_ip(value: str) -> str:
   return parsed if parsed is not None else value.strip()
 
 
+def parse_single_ip(raw: Any) -> ParseResult:
+  """解析**单值** IP 字段（如 IP 阻断表的 `ip` 列）。
+
+  与 `parse_ips` 的区别：不做列表展开，整格就是一个地址。
+  非法值进 `rejected` 而不是原样返回 —— 让"这一列有多少垃圾"
+  可见，而不是把 `1.2.3.4.5` 这种字符串直接写进数据库。
+  """
+  result = ParseResult()
+  if raw is None:
+    return result
+  text = parse_str(raw)
+  if not text:
+    return result
+  normalized = _try_parse_ip(text)
+  if normalized is None:
+    result.rejected.append(text)
+  else:
+    result.values.append(normalized)
+  return result
+
+
 def dedupe_preserve_order(values: Iterable[str]) -> list[str]:
   seen: set[str] = set()
   out: list[str] = []
@@ -256,12 +277,6 @@ def parse_bool(raw: Any) -> bool | None:
   return None
 
 
-def parse_bool_strict(raw: Any) -> bool:
-  """与 parse_bool 相同，但 None 视为 False（用于必须给布尔值的字段）。"""
-  value = parse_bool(raw)
-  return bool(value) if value is not None else False
-
-
 # ---------------------------------------------------------------------------
 # 其余字段
 # ---------------------------------------------------------------------------
@@ -279,9 +294,3 @@ def parse_list_of_str(raw: Any) -> list[str]:
   return dedupe_preserve_order(parsed.values)
 
 
-def first_non_empty(*values: Any) -> str:
-  for value in values:
-    text = parse_str(value)
-    if text:
-      return text
-  return ""

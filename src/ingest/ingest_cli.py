@@ -73,20 +73,37 @@ class NullSink:
     pass
 
 
-def _make_mongo_sink():
+MONGO_URI = "mongodb://127.0.0.1:27017/"
+MONGO_DB = "MergedDatabase"
+MONGO_COLLECTION = "Ingested"
+
+
+def _make_mongo_sink(*, uri: str | None = None,
+                     database: str | None = None,
+                     collection: str | None = None):
   """构造真实的 MongoDB 写入目标。
 
   延迟导入 pymongo：这样 dry-run 和测试在没装 pymongo 的环境下也能跑。
+  连接参数优先级：CLI 参数 > 环境变量 > 默认值（本地实例）。
+
+  这里刻意不 import `legacy/Database/DBOperations.py` —— 那是已退役的
+  历史模块（模块级就建立连接），活跃链路不该依赖它。
   """
   try:
-    from Database.DBOperations import Merged_db
+    from pymongo import MongoClient
   except ImportError as exc:
     raise SystemExit(
         "无法导入 pymongo：真实入库需要安装 requirements.txt 中的 pymongo。"
         "若只想验证解析，请加 --dry-run。") from exc
 
-  collection = Merged_db["Ingested"]
-  return _CollectionSink(collection)
+  import os
+
+  resolved_uri = (uri or os.environ.get("GFW_MONGO_URI") or MONGO_URI)
+  db_name = (database or os.environ.get("GFW_MONGO_DB") or MONGO_DB)
+  coll_name = (collection or os.environ.get("GFW_MONGO_COLLECTION")
+               or MONGO_COLLECTION)
+
+  return _CollectionSink(MongoClient(resolved_uri)[db_name][coll_name])
 
 
 class _CollectionSink:
@@ -128,6 +145,15 @@ def build_parser() -> argparse.ArgumentParser:
                  help="只处理指定数据源，可重复")
   p.add_argument("--dry-run", action="store_true",
                  help="不写库，只解析并输出质检报告")
+  p.add_argument("--uri", default=None,
+                 help=f"MongoDB 连接串，默认 {MONGO_URI}"
+                      "（也可用环境变量 GFW_MONGO_URI）")
+  p.add_argument("--database", default=None,
+                 help=f"目标数据库，默认 {MONGO_DB}"
+                      "（也可用环境变量 GFW_MONGO_DB）")
+  p.add_argument("--collection", default=None,
+                 help=f"目标集合，默认 {MONGO_COLLECTION}"
+                      "（也可用环境变量 GFW_MONGO_COLLECTION）")
   p.add_argument("--batch-size", type=int, default=5000)
   p.add_argument("--json", action="store_true", help="以 JSON 输出报告")
   p.add_argument("--out", type=Path, default=None, help="报告输出路径")
@@ -203,7 +229,8 @@ def main(argv: list[str] | None = None) -> int:
     sink = CollectingSink()
   else:
     # 延迟导入，dry-run 时不要求 pymongo 可用
-    sink = _make_mongo_sink()
+    sink = _make_mongo_sink(uri=args.uri, database=args.database,
+                            collection=args.collection)
 
   for key in keys:
     job = JOBS_BY_KEY[key]

@@ -14,7 +14,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Callable
 
 from . import fields
@@ -75,8 +75,16 @@ class SourceSchema:
 # ---------------------------------------------------------------------------
 
 
-def _ips(raw: Any) -> list[str]:
-  return fields.parse_ips(raw).values
+def _ips(raw: Any) -> Any:
+  """IP 列表解析器。
+
+  返回 `fields.ParseResult` 而不是裸 list —— 后者会丢掉 `rejected` 与
+  `corrupted` 标记，让"源数据里有多少非法 IP"这件事彻底消失。
+  `loader.parse_row` 能识别 ParseResult 并把被拒项计入 `field_issues`。
+
+  这是"每条被拒都必须上报"原则的一部分：静默丢数据会让分母失真。
+  """
+  return fields.parse_ips(raw)
 
 
 def _strs(raw: Any) -> list[str]:
@@ -89,6 +97,15 @@ def _str(raw: Any) -> str:
 
 def _bool(raw: Any) -> bool | None:
   return fields.parse_bool(raw)
+
+
+def _ip(raw: Any) -> Any:
+  """单值 IP 校验器（用于 IP 阻断表的 `ip` 列）。
+
+  返回 ParseResult，由 loader 把非法值计入 field_issues。
+  早期用 `_str` 解析这一列，`1.2.3.4.5` 这类字符串会**原样入库**。
+  """
+  return fields.parse_single_ip(raw)
 
 
 # ---------------------------------------------------------------------------
@@ -172,7 +189,7 @@ IP_BLOCKING = SourceSchema(
         ColumnSpec("timestamp", ("timestamp",), _str, multi=False,
                    required=True),
         ColumnSpec("domain", ("domain",), _str, multi=False, required=True),
-        ColumnSpec("ip", ("ip",), _str, multi=False, required=True),
+        ColumnSpec("ip", ("ip",), _ip, multi=False, required=True),
         ColumnSpec("ip_type", ("ip_type",), _str, multi=False),
         ColumnSpec("port", ("port",), _str, multi=False),
         ColumnSpec("is_accessible", ("is_accessible",), _bool, multi=False),

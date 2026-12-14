@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import csv
 import ipaddress
+import json
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -218,33 +219,143 @@ def load_inventory(domains_file: Path,
                    rejected_resolvers=rejected_resolvers)
 
 
-def load_baseline(path: Path) -> dict[str, dict[str, set[str]]]:
-  """加载 CorrectIPResult.csv 作为"公认答案"基线。
+# 基线格式标签。R1 会把来源写进信号，便于审计"这条判据依据的是什么"。
+BASELINE_CSV_SOURCE = "CorrectIPResult.csv (8.8.8.8 历史快照)"
+BASELINE_JSON_SOURCE = "calibration.baseline.v1 (多解析器实测)"
 
-  结构: {resolver_ip: {domain: {ip, ...}}}
 
-  注意: 这份基线本身是历史快照，会随 CDN 变化而过期。它只能作为
-  "与某个已知视角的答案不一致" 的证据，不能单独作为污染结论。
+def load_baseline(
+    path: Path) -> tuple[dict[str, dict[str, set[str]]], str]:
+  """加载"公认答案"基线，返回 (数据, 来源标签)。
+
+  ## 两种格式
+
+  1. **CSV**（`src/Import/CorrectIPResult.csv`）—— 历史快照。
+     结构：每行 (Domain, DNS Server, IP Address, Type)。
+     缺点：只有 8.8.8.8 一个视角、只有 IPv4、无时间戳。
+
+  2. **JSON**（`calibrate.build_baseline` 产出的 `data/baseline.json`）
+     —— 多解析器实测。结构见 `calibration.baseline.v1`。
+
+  结构统一为 `{resolver_ip: {(domain, qtype): {ip, ...}}}`。
+
+  为什么要带 qtype：CSV 基线只有 IPv4 记录，若把它的 AAAA 答案也拿来
+  比对，任何正常 AAAA 都"完全不相交"，R1 会对所有 AAAA 查询误报。
+  CSV 行里没有 qtype，只能从 `Type` 列推断；JSON 条目则天然带 qtype。
+
+  ## 为什么按后缀分派
+
+  早期实现无条件用 `csv.DictReader` 解析，喂 `baseline.json` 进去会抛
+  `ValueError: unexpected baseline columns: ['{']` —— 于是 calibrate 辛苦
+  产出的多解析器基准**没有任何消费方**，只有 CSV 单点快照真正参与判定。
   """
-  baseline: dict[str, dict[str, set[str]]] = {}
+  empty: dict[str, dict[tuple[str, str], set[str]]] = {}
   if not path.exists():
-    return baseline
+    return empty, "none"
 
+  if path.suffix.lower() == ".json":
+    return _load_baseline_json(path), BASELINE_JSON_SOURCE
+  return _load_baseline_csv(path), BASELINE_CSV_SOURCE
+
+
+def _add(baseline: dict[str, dict[tuple[str, str], set[str]]],
+         server: str, domain: str, qtype: str, ip: str) -> None:
+  if not (domain and server and ip):
+    return
+  key = (domain.lower(), qtype.upper())
+  baseline.setdefault(server, {}).setdefault(key, set()).add(ip)
+
+
+def _load_baseline_csv(
+    path: Path) -> dict[str, dict[tuple[str, str], set[str]]]:
+  baseline: dict[str, dict[tuple[str, str], set[str]]] = {}
   with path.open("r", encoding="utf-8-sig", newline="") as fh:
     reader = csv.DictReader(fh)
     fields = {name.strip().lower(): name for name in (reader.fieldnames or [])}
     col_domain = fields.get("domain")
     col_server = fields.get("dns server") or fields.get("dns_server")
     col_ip = fields.get("ip address") or fields.get("ip_address")
+    col_type = fields.get("type")
     if not (col_domain and col_server and col_ip):
       raise ValueError(f"unexpected baseline columns: {reader.fieldnames}")
 
     for row in reader:
-      domain = (row.get(col_domain) or "").strip().lower()
-      server = (row.get(col_server) or "").strip()
-      ip = (row.get(col_ip) or "").strip()
-      if not (domain and server and ip):
-        continue
-      baseline.setdefault(server, {}).setdefault(domain, set()).add(ip)
+      qtype = (row.get(col_type) or "").strip() if col_type else ""
+      # Type 列写作 "IPv4"/"IPv6"，也可能是 "A"/"AAAA"
+      qtype = {"ipv4": "A", "ipv6": "AAAA"}.get(qtype.lower(), qtype)
+      if not qtype:
+        # 没有类型列时按地址本身推断，避免把 IPv6 记到 A 名下
+        ip = (row.get(col_ip) or "").strip()
+        qtype = "AAAA" if ":" in ip else "A"
+      _add(baseline,
+           (row.get(col_server) or "").strip(),
+           (row.get(col_domain) or "").strip(),
+           qtype,
+           (row.get(col_ip) or "").strip())
+  return baseline
+
+
+def _load_baseline_json(
+    path: Path) -> dict[str, dict[tuple[str, str], set[str]]]:
+  """加载 `calibration.baseline.v1`。
+
+  每个 entry 形如::
+
+      "104.com.tw|A": {
+        "domain": "104.com.tw", "qtype": "A",
+        "global_consensus": [...], "china_consensus": [...],
+        "resolvers": {"8.8.8.8": {"ips": [...]}, ...}
+      }
+
+  优先级：
+    - 有 `resolvers` 时，逐解析器取 `ips`（最精确，R1 能知道
+      "这个解析器自己当时看到了什么"）。
+    - 否则退回区域共识（`global_consensus` / `china_consensus`），
+      但那样无法区分具体解析器，只能给该区域所有解析器都挂上。
+
+  只收录 `consensus` / `low_support_consensus` / `china_only_consensus`
+  这类"有明确答案"的条目；`unresolvable` / `nxdomain` 不是可比的答案。
+  """
+  baseline: dict[str, dict[tuple[str, str], set[str]]] = {}
+  data = json.loads(path.read_text(encoding="utf-8"))
+  if data.get("schema") != "calibration.baseline.v1":
+    raise ValueError(
+        f"unexpected baseline schema: {data.get('schema')!r} "
+        f"(expected 'calibration.baseline.v1')")
+
+  usable_status = {"consensus", "low_support_consensus",
+                   "consensus_non_public", "low_support_non_public",
+                   "china_only_consensus"}
+  region_map = {
+      r["ip"]: r.get("region", "") for r in data.get("resolvers", [])
+  }
+
+  for entry in (data.get("entries") or {}).values():
+    if entry.get("status") not in usable_status:
+      continue
+    domain = entry.get("domain") or ""
+    qtype = entry.get("qtype") or ""
+    if not (domain and qtype):
+      continue
+
+    per_resolver = entry.get("resolvers") or {}
+    added = False
+    for server, info in per_resolver.items():
+      ips = [ip for ip in (info.get("ips") or []) if ip]
+      for ip in ips:
+        _add(baseline, server, domain, qtype, ip)
+        added = True
+    if added:
+      continue
+
+    # 没有逐解析器数据时退回区域共识
+    for field, region in (("global_consensus", "Global"),
+                          ("china_consensus", "China")):
+      ips = entry.get(field) or []
+      for server, r in region_map.items():
+        if r != region:
+          continue
+        for ip in ips:
+          _add(baseline, server, domain, qtype, ip)
 
   return baseline

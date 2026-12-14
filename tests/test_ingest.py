@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import sys
 import tempfile
-import time
 import unittest
 from pathlib import Path
 
@@ -21,10 +20,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from ingest import fields
 from ingest.loader import (IngestStats, ingest_directory, ingest_file,
-                           iter_csv_rows, parse_row)
+                           parse_row)
 from ingest.schemas import (CM_DNSPOISONING, COMPARE_DNSPOISONING,
-                            IP_BLOCKING, LONG_DNSPOISONING,
-                            TRACEROUTE_WIDE, get_schema)
+                            IP_BLOCKING, TRACEROUTE_WIDE, get_schema)
 from ingest.traceroute import (iter_text_results, parse_json_line,
                                parse_text_result)
 
@@ -374,6 +372,68 @@ class TestPerformanceCharacteristics(unittest.TestCase):
       ingest_file(p, CM_DNSPOISONING, sink, batch_size=250)
       self.assertEqual(len(sink.batches), 4)
       self.assertTrue(all(b == 250 for b in sink.batches))
+
+
+class TestDataQualityIsReported(unittest.TestCase):
+  """被拒/损坏的数据必须被**统计并上报**，不能静默丢弃。
+
+  真实数据里存在字符级损坏：一条 DNS 错误消息被按字符拆进了 list
+  （`['T','h','e',' ','r','e',...]`）。解析器会保留其中合法的 IP、
+  把垃圾计入 rejected —— 但早期实现把 `ParseResult.rejected` 整个丢掉，
+  于是"源数据有多脏"这件事在报告里完全消失。
+
+  注意 `field_issues` 统计的是**被拒的值个数**，不是行数：
+  一个字段里 8 个损坏字符会记 8，不是 1。
+  """
+
+  _HEADER = ("timestamp,domain,dns_server,result_ipv4,result_ipv6\n")
+
+  def _ingest(self, row: str) -> IngestStats:
+    with tempfile.TemporaryDirectory() as td:
+      p = Path(td) / "a.csv"
+      write_csv(p, self._HEADER + row + "\n")
+      stats = IngestStats()
+      ingest_file(p, CM_DNSPOISONING, ListSink(), dry_run=True,
+                  stats=stats)
+      return stats
+
+  def test_invalid_ip_counted_in_field_issues(self):
+    stats = self._ingest(
+        '2024-10-02T00:00:00.0,x.com,8.8.8.8,"[\'1.2.3.4\',\'garbage\']",[]')
+    self.assertEqual(stats.field_issues.get("ips"), 1,
+                     "非法 IP 必须计入 field_issues")
+    self.assertEqual(stats.rows_written, 1, "合法 IP 仍应保留")
+
+  def test_character_level_corruption_counted(self):
+    stats = self._ingest(
+        '2024-10-02T00:00:00.0,x.com,8.8.8.8,'
+        '"[\'1.2.3.4\',\'T\',\'h\',\'e\',\' \']",[]')
+    self.assertGreater(stats.corrupted_rows, 0,
+                       "字符级损坏必须计入 corrupted_rows")
+    self.assertGreater(stats.field_issues.get("ips", 0), 0)
+
+  def test_duplicate_across_columns_deduped(self):
+    """同一 IP 同时出现在 result_ipv4 与 result_ipv6 时只保留一次。"""
+    with tempfile.TemporaryDirectory() as td:
+      p = Path(td) / "a.csv"
+      write_csv(p, self._HEADER +
+                '2024-10-02T00:00:00.0,x.com,8.8.8.8,'
+                '"[\'1.2.3.4\']","[\'1.2.3.4\']"\n')
+      sink = ListSink()
+      ingest_file(p, CM_DNSPOISONING, sink, dry_run=False)
+      self.assertEqual(sink.docs[0]["ips"], ["1.2.3.4"])
+
+  def test_missing_required_columns_fails_whole_file(self):
+    """整列缺失是"文件不可用"，不是"每行都脏"。"""
+    with tempfile.TemporaryDirectory() as td:
+      p = Path(td) / "a.csv"
+      write_csv(p, "timestamp,domain,record_type\n"
+                   "2024-10-02T00:00:00.0,x.com,A\n")
+      stats = IngestStats()
+      ingest_file(p, CM_DNSPOISONING, ListSink(), dry_run=True,
+                  stats=stats)
+      self.assertEqual(stats.files_failed, 1)
+      self.assertTrue(any("缺少必需列" in e for e in stats.errors))
 
 
 if __name__ == "__main__":

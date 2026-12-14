@@ -19,13 +19,12 @@ from __future__ import annotations
 import ast
 import json
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator
 
 from . import fields
 from .loader import IngestStats
-from .schemas import IP_BLOCKING
 
 # 文本结果里的状态前缀
 _NO_GFW = "No GFW detected"
@@ -233,25 +232,3 @@ def ingest_json_lines(path: Path, sink, *,
     stats.files_failed += 1
     stats.errors.append(f"{path.name}: {type(exc).__name__}: {exc}")
   return stats
-
-
-# ---------------------------------------------------------------------------
-# IPBlocking（表头统一）
-# ---------------------------------------------------------------------------
-
-
-def ingest_ip_blocking(path: Path, sink, *,
-                       batch_size: int = 5000,
-                       stats: IngestStats | None = None,
-                       dry_run: bool = False) -> IngestStats:
-  """IP 层阻断结果入库。
-
-  该表头在所有 4 个目录完全一致：
-    timestamp,domain,ip,ip_type,port,is_accessible
-
-  旧代码分别在 row[3] 取 IP（实为 ip_type）、row[6] 取 is_accessible
-  （越界），因此全部失败。
-  """
-  from .loader import ingest_file
-  return ingest_file(path, IP_BLOCKING, sink, batch_size=batch_size,
-                     stats=stats, dry_run=dry_run)

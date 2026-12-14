@@ -266,14 +266,60 @@ def _obs(**kw):
 class TestTruncationEvidence(unittest.TestCase):
 
   def test_resolved_truncation_is_info(self):
-    obs = _obs(tcp_fallback={"triggered": True, "resolved": True,
-                             "udp_answer_count": 1,
-                             "tcp_answer_count": 4,
-                             "answer_grew": True})
+    """resolved 必须意味着 TCP 真的拿到了 A/AAAA 答案。
+
+    仅 `{"triggered": True, "resolved": True}` 不足以判定成功 ——
+    TCP 也可能回 SERVFAIL/空答案。所以这里的 fixture 带完整 result。
+    """
+    tcp_answers = [
+        {"name": "x.test", "type": "A", "ttl": 60, "data": "9.9.9.9"},
+        {"name": "x.test", "type": "A", "ttl": 60, "data": "9.9.9.8"},
+    ]
+    obs = _obs(
+        flags={"tc": 1},
+        answers=[{"name": "x.test", "type": "A", "ttl": 60,
+                  "data": "1.1.1.1"}],
+        tcp_fallback={
+            "triggered": True, "resolved": True,
+            "udp_answer_count": 1, "tcp_answer_count": 2,
+            "answer_grew": True,
+            "result": {"outcome": "response",
+                       "response": {"rcode": 0, "answers": tcp_answers}},
+        })
     sig = evidence.rule_r8_truncation(obs)
     self.assertIsNotNone(sig)
     self.assertEqual(sig.rule, "R8.truncation_resolved")
     self.assertEqual(sig.severity, "info")
+    # 判定必须使用 TCP 的完整答案，而不是被截断的 UDP 答案
+    self.assertTrue(obs.truncation_resolved)
+    self.assertEqual(obs.answer_source, "tcp")
+    self.assertEqual(sorted(obs.answer_ips()), ["9.9.9.8", "9.9.9.9"])
+
+  def test_tcp_servfail_is_not_resolved(self):
+    """TCP 有响应但 rcode != 0 —— 不能当作"取得完整答案"。"""
+    obs = _obs(
+        flags={"tc": 1},
+        tcp_fallback={
+            "triggered": True, "resolved": True,
+            "result": {"outcome": "response",
+                       "response": {"rcode": 2, "answers": []}},
+        })
+    self.assertFalse(obs.truncation_resolved)
+    sig = evidence.rule_r8_truncation(obs)
+    self.assertEqual(sig.rule, "R8.truncation_unresolved")
+
+  def test_truncation_without_fallback_still_reported(self):
+    """关闭 TCP 回退时 TC=1 仍是事实，R8 必须触发。
+
+    早期实现只看 tcp_fallback 是否存在，导致 --no-tcp-fallback 时
+    被截断的观测完全不产生信号，被当成完整答案。
+    """
+    obs = _obs(flags={"tc": 1}, tcp_fallback={})
+    self.assertTrue(obs.truncated)
+    sig = evidence.rule_r8_truncation(obs)
+    self.assertIsNotNone(sig)
+    self.assertEqual(sig.rule, "R8.truncation_unresolved")
+    self.assertTrue(sig.evidence.get("tcp_fallback_disabled"))
 
   def test_unresolved_truncation_is_low(self):
     obs = _obs(tcp_fallback={"triggered": True, "resolved": False,
@@ -289,10 +335,13 @@ class TestTruncationEvidence(unittest.TestCase):
     self.assertIsNone(evidence.rule_r8_truncation(_obs()))
 
   def test_truncation_properties(self):
-    obs = _obs(tcp_fallback={"triggered": True, "resolved": True})
+    obs = _obs(flags={"tc": 1}, tcp_fallback={"triggered": True,
+                                              "resolved": False})
     self.assertTrue(obs.truncated)
-    self.assertTrue(obs.truncation_resolved)
+    self.assertFalse(obs.truncation_resolved)
     self.assertFalse(_obs().truncated)
+    # TC 位本身也是截断的证据，不依赖 tcp_fallback 是否存在
+    self.assertTrue(_obs(flags={"tc": 1}).truncated)
 
   def test_r8_in_default_rules(self):
     names = [r.__name__ for r in evidence.DEFAULT_RULES]

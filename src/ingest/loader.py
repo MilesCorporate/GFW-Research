@@ -17,11 +17,11 @@
 from __future__ import annotations
 
 import csv
-import io
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterator, Protocol
 
+from .fields import ParseResult, dedupe_preserve_order
 from .schemas import SourceSchema
 
 
@@ -123,11 +123,22 @@ def parse_row(row: dict[str, Any], schema: SourceSchema,
         merged: list[str] = []
         for raw in raw_values:
           value = spec.parser(raw)
-          if isinstance(value, list):
+          if isinstance(value, ParseResult):
+            # 解析器可以回报"被拒的值"（如非法 IP、字符级损坏），
+            # 这些必须计入 field_issues 而不是静默丢弃。
+            if value.rejected:
+              stats.issue(spec.target, len(value.rejected))
+            if value.corrupted:
+              stats.corrupted_rows += 1
+            merged.extend(value.values)
+          elif isinstance(value, list):
             merged.extend(value)
           elif value not in (None, ""):
             merged.append(value)
-        merged = [v for v in merged if v not in (None, "")]
+        # 多值字段按**集合**语义合并：同一个 IP 同时出现在
+        # result_ipv4 与 result_ipv6 时只保留一次。
+        merged = dedupe_preserve_order(
+            [v for v in merged if v not in (None, "")])
         if not merged:
           if spec.required:
             stats.reject(f"empty_required:{spec.target}")
@@ -139,6 +150,17 @@ def parse_row(row: dict[str, Any], schema: SourceSchema,
         chosen = None
         for raw in raw_values:
           value = spec.parser(raw)
+          if isinstance(value, ParseResult):
+            # 校验型单值解析器（如 ip 列）：非法值必须上报，
+            # 不能原样写进数据库。
+            if value.rejected:
+              stats.issue(spec.target, len(value.rejected))
+            if value.corrupted:
+              stats.corrupted_rows += 1
+            if not value.values:
+              continue
+            chosen = value.values[0]
+            break
           if value not in (None, ""):
             chosen = value
             break
@@ -169,14 +191,6 @@ def parse_row(row: dict[str, Any], schema: SourceSchema,
 # ---------------------------------------------------------------------------
 
 
-def open_text(path: Path) -> io.TextIOBase:
-  """统一以 utf-8 读取，坏字节替换而不是崩溃。
-
-  原数据里确实存在非 UTF-8 字节；崩溃会丢掉整个文件。
-  """
-  return path.open("r", encoding="utf-8", errors="replace", newline="")
-
-
 def detect_csv_encoding(path: Path) -> str:
   with path.open("rb") as fh:
     head = fh.read(4)
@@ -185,13 +199,20 @@ def detect_csv_encoding(path: Path) -> str:
   return "utf-8"
 
 
-def iter_csv_rows(path: Path) -> Iterator[dict[str, Any]]:
+def iter_csv_rows(path: Path,
+                  expected_header: tuple[str, ...] | None = None
+                  ) -> Iterator[dict[str, Any]]:
   """按 DictReader 流式读取。列名去空白。
 
   容错：部分源文件缺失表头（实测 `DNS_Checking_Result_2025_02_06.csv`
   第一行直接是数据），此时 DictReader 会把第一行数据当列名，导致
   后续每一行都取不到 `timestamp` 而全部被拒。
-  这里先探测首行是否像表头，不像就用 schema 的期望列名重建。
+  这里先探测首行是否像表头，不像就用 `expected_header`（由调用方从
+  schema 推导）重建；未提供时才退回 `CANONICAL_HEADERS`。
+
+  早期实现只认 `CANONICAL_HEADERS`（DNS 结果的 7 列顺序），
+  导致 IP 阻断这类列序完全不同的无表头文件会被按错误列名解析 ——
+  数据"成功"入库但每个字段都错位。
   """
   encoding = detect_csv_encoding(path)
   with path.open("r", encoding=encoding, errors="replace",
@@ -209,8 +230,8 @@ def iter_csv_rows(path: Path) -> Iterator[dict[str, Any]]:
       header_row = fieldnames
       pending: list[list[str]] | None = None
     else:
-      # 首行就是数据：用规范列名重建表头，并把首行放回待处理
-      header_row = list(CANONICAL_HEADERS)
+      # 首行就是数据：用期望列名重建表头，并把首行放回待处理
+      header_row = list(expected_header or CANONICAL_HEADERS)
       pending = [first]
 
     def rows() -> Iterator[list[str]]:
@@ -262,11 +283,26 @@ def _looks_like_header(fieldnames: list[str]) -> bool:
   return hits >= 1
 
 
-def iter_source_rows(path: Path) -> Iterator[dict[str, Any]]:
+def expected_header_for(schema: SourceSchema) -> tuple[str, ...]:
+  """从 schema 推导无表头文件的标准列序。
+
+  取每个 ColumnSpec 的首个候选列名，顺序与 schema 声明一致 ——
+  这正是"无表头文件"应当遵循的列序。
+  """
+  out: list[str] = []
+  for spec in schema.columns:
+    out.append(spec.sources[0] if spec.sources else spec.target)
+  return tuple(out)
+
+
+def iter_source_rows(path: Path,
+                     schema: SourceSchema | None = None
+                     ) -> Iterator[dict[str, Any]]:
   """按扩展名选择读取方式。"""
   suffix = path.suffix.lower()
   if suffix == ".csv":
-    yield from iter_csv_rows(path)
+    expected = expected_header_for(schema) if schema else None
+    yield from iter_csv_rows(path, expected_header=expected)
   elif suffix == ".txt":
     yield from iter_txt_rows(path)
   else:
@@ -291,6 +327,51 @@ def iter_txt_rows(path: Path) -> Iterator[dict[str, Any]]:
 # ---------------------------------------------------------------------------
 # 入库
 # ---------------------------------------------------------------------------
+
+
+def _check_required_columns(path: Path, schema: SourceSchema,
+                            stats: IngestStats) -> None:
+  """整文件级校验：缺列的文件直接判为失败，而不是逐行拒绝。
+
+  为什么需要它：`SourceSchema.required_columns` / `missing_required()`
+  曾经是**死代码** —— 定义得很完整，但没有任何调用方。后果是：
+  列全缺的文件会逐行产出 `empty_required`，质检出 100% 拒绝率，
+  但 `files_failed` 仍是 0，CLI 也以 exit 0 结束。
+  "整份数据不能用"和"个别行脏"是两回事，必须分开上报。
+  """
+  if not schema.required_columns:
+    return
+  if path.suffix.lower() != ".csv":
+    return  # 文本/JSONL 源没有固定表头
+
+  encoding = detect_csv_encoding(path)
+  with path.open("r", encoding=encoding, errors="replace",
+                 newline="") as fh:
+    reader = csv.reader(fh)
+    try:
+      first = next(reader)
+    except StopIteration:
+      return
+  fieldnames = [name.strip() for name in first]
+  known = any(f.lower() in _KNOWN_HEADER_TOKENS for f in fieldnames)
+  if _looks_like_header(fieldnames):
+    missing = schema.missing_required(fieldnames)
+    if missing:
+      raise ValueError(
+          f"缺少必需列 {missing}（文件列名: {fieldnames}）")
+    return
+
+  # 首行既不像已知表头、也没有任何已知列名 —— 这可能是"无表头数据"
+  # （按规范列名重建），也可能是格式完全不对的文件。
+  # 用一行数据能否解析出必填字段来区分：如果首行全是未知列名，
+  # 重建表头后每行都会缺字段，这时应当整文件失败而不是逐行拒绝。
+  if not known and all(len(str(f)) > 0 for f in fieldnames):
+    # 尝试按规范列名重建后解析首行；若必填列在规范列名里也凑不齐，失败
+    missing = schema.missing_required(list(CANONICAL_HEADERS))
+    if missing:
+      raise ValueError(
+          f"无法识别该文件的表头且缺少必需列 {missing}"
+          f"（文件首行: {fieldnames}）")
 
 
 def ingest_file(path: Path,
@@ -318,7 +399,8 @@ def ingest_file(path: Path,
     batch = []
 
   try:
-    for row in iter_source_rows(path):
+    _check_required_columns(path, schema, stats)
+    for row in iter_source_rows(path, schema):
       stats.rows_read += 1
       document = parse_row(row, schema, stats)
       if document is None:

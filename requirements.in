@@ -1,30 +1,27 @@
 # GFW-Research 依赖清单
 #
-# 注意：src/collect/、src/calibrate/、src/ingest/ 三层只依赖 Python 标准库，
-# 不需要安装这里的任何包。下列依赖只服务于历史分析与绘图模块。
+# ⚠️ 活跃链路（src/collect、src/calibrate、src/ingest）**只依赖 Python 标准库**，
+#    不需要安装这里的任何包。这一点由 `tests/test_core_stdlib_only.py` 锁定。
+#
+# 下列依赖只服务于**已退役的历史分析代码**（legacy/ 下的 MongoDB 分析、
+# 绘图与旧采集脚本）。没有它们，活跃链路与全部测试仍然可用。
 #
 # 用 pip-compile 生成锁定文件：
-#   pip-compile requirements.in
+#   pip-compile --output-file=requirements.txt requirements.in
 
-# —— 历史分析 / 绘图 ——
+# —— 历史分析 / 绘图（legacy/Database/Graph）——
 matplotlib      # 图表
 networkx        # 路径图
-scipy           # 统计
 tqdm            # 进度条
 
-# —— 数据入库 ——
+# —— 历史数据入库（legacy/Database/DBOperations.py）——
 pymongo         # MongoDB
 
-# —— 归档 ——
-py7zr           # 读写 .7z
+# —— 旧采集脚本（legacy/scripts/）——
+dnspython       # compareGroup / scripts_GFW_DNSPoisoning 的 DNS 查询
+py7zr           # compareGroup 压缩结果
+geoip2          # GFW_Location_IPBlocking 的 IP 定位
+scapy           # GFW_Location_IPBlocking 的 TCP RST 探测（仅 Windows）
 
-# —— IP 定位（legacy 脚本）——
-geoip2          # GeoLite2 城市库
-
-# —— TCP RST 检测（legacy，仅 Windows）——
-scapy
-
-# 说明：dnspython 已移除。
-# 采集层 (src/collect/dns_wire.py) 用标准库自行实现 DNS 报文编解码，
-# 目的是保留原始证据（事务 ID、0x20 大小写回显、逐 RR 的 TTL 等），
-# dnspython 的抽象会丢掉这些字段。代码中没有任何地方 import dnspython。
+# 说明：scipy 已移除 —— 全仓库没有任何 import scipy 的代码，
+# 它此前只是被误列进依赖清单。

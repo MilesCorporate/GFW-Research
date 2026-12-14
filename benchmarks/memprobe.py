@@ -67,13 +67,26 @@ def _linux_rss_mb() -> float:
 
 
 def peak_rss_mb() -> float:
-  """历史峰值。仅用于"整个进程最高用了多少"，不可用于增量测量。"""
+  """历史峰值（MB）。仅用于"整个进程最高用了多少"，不可用于增量测量。
+
+  `ru_maxrss` 的单位是**平台相关**的：
+
+    - Linux: 千字节 (KB)
+    - macOS: 字节 (B)
+
+  早期实现把 macOS 的值除以 1e3（得到 KB），却当作 MB 返回 ——
+  实测报出 15908 "MB"，而同期 current_rss_mb() 只有 15.5 MB，
+  差了 1024 倍。这个 bug 让 `test_peak_rss_is_not_usable_for_delta`
+  的断言恒真，也就失去了它本来的防护作用。
+
+  正确的换算：Linux 除以 1024（KB→MB），macOS 除以 1024*1024（B→MB）。
+  """
   import resource
 
-  return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (1024
-                                                               if sys.platform
-                                                               == "linux"
-                                                               else 1e3)
+  raw = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+  if sys.platform == "linux":
+    return raw / 1024
+  return raw / (1024 * 1024)
 
 
 class RssTracker:

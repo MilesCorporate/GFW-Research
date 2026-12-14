@@ -21,7 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from calibrate import domains as D
 from calibrate.build_baseline import (DomainAnswer, classify_ip, split_public,
                                       _regional_view)
-from collect.inventory import is_valid_domain, load_domains
+from collect.inventory import load_domains
 
 
 class TestDomainCandidateFilter(unittest.TestCase):

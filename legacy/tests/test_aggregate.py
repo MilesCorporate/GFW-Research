@@ -1,4 +1,11 @@
-"""聚合层与绘图修复的回归测试。
+"""已退役聚合层与绘图修复的回归测试（legacy）。
+
+这些测试随 `legacy/Database/` 一起退役 —— 它们锁定的是历史分析代码
+的行为（10.9x 扫描优化、O(n) 去重叠、_to_bool 修复），不是活跃链路。
+
+运行方式（需要手动加 legacy 到路径）：
+
+    python3 -m unittest discover -s legacy/tests -p "test_*.py"
 
 覆盖：
   - scan_by_resolver 只扫描一次（旧实现每个 server 扫一遍）
@@ -18,11 +25,12 @@ import unittest
 from collections import defaultdict
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+LEGACY_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(LEGACY_ROOT))
 
 from Database.Graph import aggregate
 
-GRAPH_DIR = Path(__file__).resolve().parents[1] / "src" / "Database" / "Graph"
+GRAPH_DIR = LEGACY_ROOT / "Database" / "Graph"
 
 
 def extract_functions(filename: str, names: tuple[str, ...]) -> dict:

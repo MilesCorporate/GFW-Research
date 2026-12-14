@@ -7,15 +7,9 @@
 512 并发要 36GB」。这是错的 —— `ru_maxrss` 是进程历史峰值且从不下降，
 并且 macOS 线程栈是惰性分配，未触及的栈页不计入 RSS。
 
-用真实 RSS（`benchmarks/memprobe.py`）实测：
-
-| 并发方式 | 并发 512 吞吐 | 真实内存增量 |
-|---|---|---|
-| `ThreadPoolExecutor(512)` | 578 ops/s | **+30 MB** |
-| asyncio 单线程 | 581 ops/s | **+7 MB** |
-| `ThreadPoolExecutor(2000)` | — | **+2.2 MB** |
-
-**内存不是瓶颈**，两种模型的吞吐也基本持平。
+用真实 RSS（`benchmarks/memprobe.py`）实测，线程数 256/512/1000/2000
+的内存增量分别是 +0.0/+0.4/+0.7/+5.0 MB；asyncio 在同样并发档位下
+增量均约 0.1 MB。**内存不是瓶颈**，两种模型的吞吐也基本持平。
 
 选 asyncio 的理由是工程性的：
   - 事件循环单线程，无调度抖动，尾延迟更稳定
@@ -23,12 +17,15 @@
   - **阻塞调用会立刻卡住整个循环而暴露出来**，而不是悄悄占住一个线程
 
 真实的吞吐瓶颈是**对端限速**：实测并发从 512 提到 1024，
-吞吐停在 313 ops/s 不再增长。
+吞吐停在约 313 ops/s 不再增长。
 
 ## 设计
 
 - 事件循环**单线程**，不含任何阻塞调用
-- 结果通过 `asyncio.Queue` 交给独立的写盘线程（有界，背压自然生效）
+- 只维持 `concurrency` 个在飞任务（滚动窗口）。早期实现一次性
+  `ensure_future` 全部计划，task 对象按计划数分配 —— 20 万个待执行
+  task 就要 233 MiB，全量计划（70 万单元）约 816 MiB。
+- 结果通过有界队列交给独立的写盘线程（背压自然生效）
 - 断点库操作也在写盘线程里做，探测路径完全不碰 SQLite
 - 保留同步 `probe_dns()` 供测试与单次调用；两者共享 `dns_wire` 编解码
 
@@ -45,7 +42,7 @@ import asyncio
 import random
 import socket
 import time
-from typing import Any, Awaitable, Iterable, Iterator
+from typing import Any, Iterable
 
 from . import dns_wire
 from .dns_probe import _check_echo, _message_to_dict, randomize_case
@@ -177,11 +174,18 @@ async def probe_dns_async(domain: str,
         payload = await _recv_with_timeout(loop, sock, timeout)
         attempt["total_ms"] = round((time.perf_counter() - started) * 1000, 3)
       except OSError as exc:
-        # 与同步版 probe_dns 的字段约定保持一致：OSError 只反映在
-        # outcome 里，不额外挂 os_error 字段。两个引擎产出的记录结构
-        # 必须完全相同，否则下游无法统一处理（有测试锁定这一点）。
+        # 与同步版 probe_dns 的字段约定**逐字段一致**：outcome 给出分类，
+        # os_error 保留原始 errno 与消息。
+        #
+        # 早期这里刻意不写 os_error（注释还声称"与同步版一致"），
+        # 结果是两个引擎只在 connection-refused 路径结构相同；
+        # 遇到 EACCES/ENETUNREACH/EHOSTUNREACH 就分叉，下游无法统一处理。
+        # `tests/test_concurrency.py::TestEngineEquivalence` 现在覆盖
+        # 这些错误码。
         attempt["total_ms"] = round((time.perf_counter() - started) * 1000, 3)
         attempt["outcome"] = _classify_os_error(exc)
+        attempt["os_error"] = {"errno": exc.errno,
+                               "message": str(exc)[:500]}
         attempts.append(attempt)
         continue
     finally:
@@ -252,8 +256,12 @@ def _summarize_tcp_fallback(tcp: dict[str, Any],
     answers = response.get("answers") or []
     tcp_answer_count = sum(
         1 for rr in answers if rr.get("type") in ("A", "AAAA"))
-    info["resolved"] = True
+    info["tcp_rcode_name"] = response.get("rcode_name")
     info["tcp_answer_count"] = tcp_answer_count
+    # 与同步版 `_do_tcp_fallback` 判定完全一致：resolved 要求
+    # TCP 真的给出 NOERROR + A/AAAA 记录，而不只是"有响应"。
+    info["resolved"] = bool(response.get("rcode") == 0
+                            and tcp_answer_count > 0)
     info["answer_grew"] = tcp_answer_count > udp_answer_count
     info["echo"] = _check_echo_from_dict(response, query_id, wire_name,
                                          qtype_code)
@@ -343,6 +351,18 @@ async def collect_async(plans: Iterable[Any],
   `on_result(plan, probe, error)` 在事件循环线程里被同步调用 ——
   它必须**不做阻塞操作**（写盘与 SQLite 应放到独立线程）。
 
+  ## 为什么是"滚动窗口"而不是一次性建 task
+
+  早期实现把所有计划一次性 `ensure_future` 掉。那个版本的注释声称
+  「内存与并发解耦」，但 task 对象本身就是按**计划数**分配的：
+  实测 200,000 个待执行 task 占 233 MiB，而一份典型全量计划是
+  70 万单元（1 万域名 × 2 qtype × 35 解析器）—— 约 800 MiB 的
+  纯 task 开销，且 `asyncio.Semaphore` 只是让它们"等"在内部，并不会
+  阻止这些协程对象被创建。低并发 + 大计划是最坏的组合。
+
+  现在只维持 `concurrency` 个在飞任务：完成一个再补一个。
+  峰值内存与并发度成正比，与计划总量无关 —— 这才是原本想要的性质。
+
   返回按 outcome 分类的计数。
   """
   semaphore = asyncio.Semaphore(concurrency)
@@ -351,26 +371,36 @@ async def collect_async(plans: Iterable[Any],
   def bump(kind: str) -> None:
     counts[kind] = counts.get(kind, 0) + 1
 
-  tasks = [
-      asyncio.ensure_future(
-          _worker_probe(p, semaphore, timeout=timeout, retries=retries,
-                        edns_buffer=edns_buffer, use_0x20=use_0x20,
-                        tcp_fallback=tcp_fallback))
-      for p in plans
-  ]
+  async def one(plan: Any) -> None:
+    # `_worker_probe` 内部自带信号量；这里不再重复获取，
+    # 否则 concurrency=1 时会自锁死。
+    plan, probe, error = await _worker_probe(
+        plan, semaphore, timeout=timeout, retries=retries,
+        edns_buffer=edns_buffer, use_0x20=use_0x20,
+        tcp_fallback=tcp_fallback)
+    if error is not None:
+      bump("error")
+    else:
+      bump(probe.get("outcome", "unknown"))
+    on_result(plan, probe, error)
 
+  # 滚动窗口：同时在飞的协程数不超过 concurrency。
+  inflight: set[asyncio.Task] = set()
   try:
-    for coro in asyncio.as_completed(tasks):
-      plan, probe, error = await coro
-      if error is not None:
-        bump("error")
-      else:
-        bump(probe.get("outcome", "unknown"))
-      on_result(plan, probe, error)
+    for plan in plans:
+      task = asyncio.ensure_future(one(plan))
+      inflight.add(task)
+      task.add_done_callback(inflight.discard)
+      if len(inflight) >= concurrency:
+        await asyncio.wait(inflight, return_when=asyncio.FIRST_COMPLETED)
+    if inflight:
+      await asyncio.wait(inflight)
   finally:
-    for task in tasks:
+    for task in inflight:
       if not task.done():
         task.cancel()
+    if inflight:
+      await asyncio.gather(*inflight, return_exceptions=True)
 
   return counts
 

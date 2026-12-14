@@ -150,7 +150,7 @@ class TestEvaluateIntegration(unittest.TestCase):
 
   def test_evaluate_with_baseline_fires_r1(self):
     obs_list = [obs(ips=("1.1.1.1",))]
-    baseline = {"8.8.8.8": {"example.com": {"9.9.9.9"}}}
+    baseline = {"8.8.8.8": {("example.com", "A"): {"9.9.9.9"}}}
     sigs = evidence.evaluate(obs_list, baseline=baseline)
     self.assertIn("R1.answer_divergence", {s.rule for s in sigs})
 

@@ -140,18 +140,23 @@ class ResourceRecord:
   ttl: int
   rdata_raw: bytes
   data: Any = None
+  # 名字里有非 ASCII 标签：name 是"尽力表示"，不能用于逐字节回显比较
+  non_ascii_label: bool = False
 
   @property
   def type_name(self) -> str:
     return TYPE_NAMES.get(self.rtype, f"TYPE{self.rtype}")
 
   def as_dict(self) -> dict[str, Any]:
-    return {
+    out = {
         "name": self.name,
         "type": self.type_name,
         "ttl": self.ttl,
         "data": self.data if self.data is not None else self.rdata_raw.hex(),
     }
+    if self.non_ascii_label:
+      out["non_ascii_label"] = True
+    return out
 
 
 @dataclass(slots=True)
@@ -261,9 +266,22 @@ def _decode_name(buf: bytes, offset: int,
     labels.append(buf[pos:pos + length])
     pos += length
 
-  # 解码时保留大小写 —— 0x20 编码校验依赖它
-  name = ".".join(lbl.decode("ascii", "replace") for lbl in labels)
-  return name, consumed  # type: ignore[return-value]
+  # 解码时保留大小写 —— 0x20 编码校验依赖它。
+  #
+  # 非 ASCII 标签（IDN 的 UTF-8 形态，或损坏/伪造的标签）会被
+  # "replace" 成 U+FFFD。这会让字节级比较必然不等，从而被 R3 误判成
+  # "响应未回显查询"（severity=high）。这里显式记录这种情况，
+  # 让规则层能区分"路径改写"与"我们无法逐字节表示这个名字"。
+  parts: list[str] = []
+  has_non_ascii = False
+  for lbl in labels:
+    try:
+      parts.append(lbl.decode("ascii"))
+    except UnicodeDecodeError:
+      has_non_ascii = True
+      parts.append(lbl.decode("ascii", "replace"))
+  name = ".".join(parts)
+  return name, consumed, has_non_ascii  # type: ignore[return-value]
 
 
 def _decode_rdata(buf: bytes, rtype: int, offset: int,
@@ -284,19 +302,19 @@ def _decode_rdata(buf: bytes, rtype: int, offset: int,
     return ":".join(f"{p:x}" for p in parts)
 
   if rtype in (TYPE_CNAME, TYPE_NS, TYPE_PTR, TYPE_DNAME):
-    name, _ = _decode_name(buf, offset)
+    name, _, _non_ascii = _decode_name(buf, offset)
     return name
 
   if rtype == TYPE_MX:
     if rdlength < 3:
       raise DNSDecodeError("bad MX rdata")
     preference = struct.unpack("!H", buf[offset:offset + 2])[0]
-    name, _ = _decode_name(buf, offset + 2)
+    name, _, _non_ascii = _decode_name(buf, offset + 2)
     return {"preference": preference, "exchange": name}
 
   if rtype == TYPE_SOA:
-    mname, pos = _decode_name(buf, offset)
-    rname, pos = _decode_name(buf, pos)
+    mname, pos, _na1 = _decode_name(buf, offset)
+    rname, pos, _na2 = _decode_name(buf, pos)
     if pos + 20 > end:
       raise DNSDecodeError("truncated SOA rdata")
     serial, refresh, retry, expire, minimum = struct.unpack(
@@ -331,23 +349,27 @@ def parse_message(buf: bytes) -> DNSMessage:
 
   pos = 12
   for _ in range(qd):
-    name, pos = _decode_name(buf, pos)
+    name, pos, non_ascii = _decode_name(buf, pos)
     if pos + 4 > len(buf):
       raise DNSDecodeError("truncated question section")
     qtype, qclass = struct.unpack("!HH", buf[pos:pos + 4])
     pos += 4
-    msg.question.append({
+    question: dict[str, Any] = {
         "name": name,
         "type": TYPE_NAMES.get(qtype, f"TYPE{qtype}"),
         "type_code": qtype,
         "class": qclass,
-    })
+    }
+    if non_ascii:
+      # 名字含非 ASCII 标签：name 是"尽力表示"，不能用于逐字节回显比较
+      question["non_ascii_label"] = True
+    msg.question.append(question)
 
   def read_rrs(count: int) -> list[ResourceRecord]:
     nonlocal pos
     out: list[ResourceRecord] = []
     for _ in range(count):
-      name, pos = _decode_name(buf, pos)
+      name, pos, non_ascii = _decode_name(buf, pos)
       if pos + 10 > len(buf):
         raise DNSDecodeError("truncated resource record header")
       rtype, rclass, ttl, rdlength = struct.unpack("!HHIH", buf[pos:pos + 10])
@@ -365,7 +387,8 @@ def parse_message(buf: bytes) -> DNSMessage:
                                 ttl=ttl,
                                 rdata_raw=buf[rdata_start:rdata_start +
                                               rdlength],
-                                data=data))
+                                data=data,
+                                non_ascii_label=non_ascii))
     return out
 
   msg.answers = read_rrs(an)

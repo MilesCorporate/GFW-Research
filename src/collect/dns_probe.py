@@ -13,10 +13,8 @@
 from __future__ import annotations
 
 import errno
-import os
 import random
 import socket
-import struct
 import time
 from typing import Any
 
@@ -45,12 +43,6 @@ def randomize_case(name: str, rng: random.Random) -> str:
   return "".join(out)
 
 
-def _format_sockaddr(addr: Any) -> str:
-  if isinstance(addr, tuple) and addr:
-    return str(addr[0])
-  return str(addr)
-
-
 def _classify_os_error(exc: OSError) -> str:
   """把 errno 翻译成稳定的、可统计的字符串。"""
   mapping = {
@@ -65,11 +57,18 @@ def _classify_os_error(exc: OSError) -> str:
   return mapping.get(exc.errno, f"os_error_{exc.errno}")
 
 
-def _recv_udp(sock: socket.socket,
-              deadline: float) -> tuple[bytes | None, str | None]:
+def _recv_udp(
+    sock: socket.socket,
+    deadline: float) -> tuple[bytes | None, str | None,
+                              dict[str, Any] | None]:
   """从已 connect 的 UDP socket 收一个报文。
 
-  返回 (payload, error_kind)。超时返回 (None, "timeout")。
+  返回 (payload, error_kind, os_error)。超时返回 (None, "timeout", None)。
+
+  `os_error` 只在真正的 OSError 时非空，内容与异步引擎的字段逐字段一致
+  （`{"errno", "message"}`）。早期这里把异常压成分类字符串就丢掉了 errno，
+  导致同步引擎的 attempt 比异步引擎少一个字段 —— 同一份 JSONL 里
+  两种记录结构不一致，下游无法统一处理。
 
   注意: connect() 之后内核会过滤非对端报文，所以这里看不到"第三方注入"
   的原始包。真正的源地址校验需要未连接的 socket 或抓包；本函数在
@@ -78,14 +77,15 @@ def _recv_udp(sock: socket.socket,
   """
   remaining = deadline - time.monotonic()
   if remaining <= 0:
-    return None, "timeout"
+    return None, "timeout", None
   sock.settimeout(remaining)
   try:
-    return sock.recv(65535), None
+    return sock.recv(65535), None, None
   except socket.timeout:
-    return None, "timeout"
+    return None, "timeout", None
   except OSError as exc:
-    return None, _classify_os_error(exc)
+    return None, _classify_os_error(exc), {
+        "errno": exc.errno, "message": str(exc)[:500]}
 
 
 def query_tcp(resolver_ip: str,
@@ -246,7 +246,7 @@ def probe_dns(domain: str,
       attempt["send_ms"] = round((send_done - started) * 1000, 3)
 
       deadline = time.monotonic() + timeout
-      payload, err = _recv_udp(sock, deadline)
+      payload, err, recv_os_error = _recv_udp(sock, deadline)
       attempt["total_ms"] = round((time.perf_counter() - started) * 1000, 3)
     except OSError as exc:
       attempt["total_ms"] = round((time.perf_counter() - started) * 1000, 3)
@@ -259,6 +259,8 @@ def probe_dns(domain: str,
 
     if payload is None:
       attempt["outcome"] = err or "timeout"
+      if recv_os_error is not None:
+        attempt["os_error"] = recv_os_error
       attempts.append(attempt)
       continue
 
@@ -332,8 +334,14 @@ def _do_tcp_fallback(resolver_ip: str,
     answers = response.get("answers") or []
     tcp_answer_count = sum(
         1 for rr in answers if rr.get("type") in ("A", "AAAA"))
-    info["resolved"] = True
+    info["tcp_rcode_name"] = response.get("rcode_name")
     info["tcp_answer_count"] = tcp_answer_count
+    # `resolved` 表示"真的拿到了完整答案"，不是"TCP 有响应"。
+    # TCP 也可能返回 SERVFAIL/空答案 —— 那种情况下答案依然不完整，
+    # 下游必须把它当作 unresolved，否则 R8 会输出"已取得完整答案"的
+    # info/high 信号，把缺失的数据洗成可信结论。
+    info["resolved"] = bool(response.get("rcode") == 0
+                            and tcp_answer_count > 0)
     info["answer_grew"] = tcp_answer_count > udp_answer_count
     info["echo"] = _check_echo_from_dict(response, query_id, wire_name,
                                          qtype_code)
@@ -379,9 +387,12 @@ def _check_echo(msg: dns_wire.DNSMessage, query_id: int, wire_name: str,
 
   echoed_name = None
   echoed_type = None
+  non_ascii = False
   if msg.question:
-    echoed_name = msg.question[0].get("name")
-    echoed_type = msg.question[0].get("type_code")
+    q = msg.question[0]
+    echoed_name = q.get("name")
+    echoed_type = q.get("type_code")
+    non_ascii = bool(q.get("non_ascii_label"))
 
   # 逐字符比较，保持大小写敏感
   name_match = echoed_name == wire_name
@@ -392,9 +403,13 @@ def _check_echo(msg: dns_wire.DNSMessage, query_id: int, wire_name: str,
       "name_match": name_match,
       "type_match": type_match,
       "qname_echoed": echoed_name,
+      # 名字含非 ASCII 标签时，字符串比较不具证据力（解码会替换成
+      # U+FFFD），规则层据此跳过 qname 判定而不是误报"路径改写"。
+      "non_ascii_label": non_ascii,
       # 若不合规解析器做了大小写折叠，这里会显示差异位置
-      "case_folded": (echoed_name or "").lower() == wire_name.lower()
-      and not name_match,
+      "case_folded": (not non_ascii
+                      and (echoed_name or "").lower() == wire_name.lower()
+                      and not name_match),
       "question_count": len(msg.question),
   }
 
@@ -410,6 +425,7 @@ def _check_echo_from_dict(response: dict[str, Any], query_id: int,
   question = response.get("question") or []
   echoed_name = question[0].get("name") if question else None
   echoed_type = question[0].get("type_code") if question else None
+  non_ascii = bool(question[0].get("non_ascii_label")) if question else False
 
   name_match = echoed_name == wire_name
   return {
@@ -417,7 +433,9 @@ def _check_echo_from_dict(response: dict[str, Any], query_id: int,
       "name_match": name_match,
       "type_match": echoed_type == qtype_code,
       "qname_echoed": echoed_name,
-      "case_folded": (echoed_name or "").lower() == wire_name.lower()
-      and not name_match,
+      "non_ascii_label": non_ascii,
+      "case_folded": (not non_ascii
+                      and (echoed_name or "").lower() == wire_name.lower()
+                      and not name_match),
       "question_count": len(question),
   }

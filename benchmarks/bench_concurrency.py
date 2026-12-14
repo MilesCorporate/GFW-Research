@@ -22,19 +22,17 @@ from __future__ import annotations
 
 import random
 import sqlite3
-import statistics
 import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from memprobe import RssTracker, current_rss_mb  # noqa: E402
+from memprobe import RssTracker  # noqa: E402
 
 
 # ---------------------------------------------------------------------------

@@ -28,7 +28,9 @@ def build_parser() -> argparse.ArgumentParser:
       description="从采集 JSONL 生成证据报告（不输出污染结论）")
   p.add_argument("inputs", nargs="+", type=Path, help="一个或多个 JSONL 文件")
   p.add_argument("--baseline", type=Path, default=None,
-                 help="基线 CSV，默认 src/Import/CorrectIPResult.csv")
+                 help="基线文件（CSV 或 calibrate 产出的 JSON）。默认优先用 "
+                      "data/baseline.json（多解析器实测），不存在时回退 "
+                      "src/Import/CorrectIPResult.csv（8.8.8.8 单点快照）")
   p.add_argument("--out", type=Path, default=None,
                  help="报告输出路径（默认打印到 stdout）")
   p.add_argument("--min-severity", default="info",
@@ -43,29 +45,41 @@ _SEVERITY_ORDER = {"info": 0, "low": 1, "medium": 2, "high": 3}
 
 
 def load_observations(paths: list[Path]) -> tuple[list[Any], dict[str, Any]]:
-  """合并多份 JSONL，返回 (观测列表, 加载统计)。"""
+  """合并多份 JSONL，返回 (观测列表, 加载统计)。
+
+  这里**逐文件流式**读取：统计与 Observation 提取都在单文件遍历中完成，
+  不再把整个文件的记录先读成 list。
+
+  早期实现 `recs = list(records.iter_jsonl(path))` 会把一个文件的所有
+  记录同时驻留内存 —— 与"采集可跑数天、输出 GB 级 JSONL"的设计声明
+  相反。注意 `evaluate()` 仍然需要拿到全部 Observation（群体规则 R6/R7
+  要跨观测比较），所以**最终列表仍然驻留**；这里修掉的是"同一批记录
+  被驻留两次"（原始 dict + Observation）。
+  """
   obs: list[Any] = []
   stats: dict[str, Any] = {"files": [], "corrupt_lines": 0,
                            "record_types": {}}
   for path in paths:
     if not path.exists():
       raise FileNotFoundError(path)
-    recs = list(records.iter_jsonl(path))
     stats["files"].append(str(path))
-    for rec in recs:
+    for rec in records.iter_jsonl(path):
       if "_corrupt_line" in rec:
         stats["corrupt_lines"] += 1
         continue
       kind = rec.get("record_type", "unknown")
       stats["record_types"][kind] = stats["record_types"].get(kind, 0) + 1
-    obs.extend(evidence.observations_from_records(recs))
+      obs.extend(evidence.observations_from_records([rec]))
   return obs, stats
 
 
-def build_report(observations: list[Any],
-                 baseline: dict[str, dict[str, set[str]]] | None,
-                 *, min_severity: str = "info") -> dict[str, Any]:
-  signals = evidence.evaluate(observations, baseline=baseline)
+def build_report(
+    observations: list[Any],
+    baseline: dict[str, dict[tuple[str, str], set[str]]] | None,
+    *, min_severity: str = "info",
+    baseline_source: str = "none") -> dict[str, Any]:
+  signals = evidence.evaluate(observations, baseline=baseline,
+                              baseline_source=baseline_source)
   floor = _SEVERITY_ORDER[min_severity]
   signals = [s for s in signals if _SEVERITY_ORDER[s.severity] >= floor]
   signals.sort(key=lambda s: (-_SEVERITY_ORDER[s.severity], s.rule,
@@ -80,6 +94,7 @@ def build_report(observations: list[Any],
       "schema_version": records.SCHEMA_VERSION,
       "observation_count": len(observations),
       "baseline_used": bool(baseline),
+      "baseline_source": baseline_source,
       "summary": evidence.summarize(signals),
       "signals": [s.as_dict() for s in signals],
       "domains_with_signals": {
@@ -115,16 +130,30 @@ def build_report(observations: list[Any],
   }
 
 
+def _default_baseline_path() -> Path:
+  """默认基线：优先用 calibrate 产出的多解析器基准。
+
+  它覆盖 35 个解析器，比 `CorrectIPResult.csv`（8.8.8.8 单点、仅 IPv4）
+  强得多 —— 后者会让 34/35 的解析器完全跳过 R1。
+  """
+  root = repo_root()
+  calibrated = root / "data" / "baseline.json"
+  if calibrated.exists():
+    return calibrated
+  return root / "src" / "Import" / "CorrectIPResult.csv"
+
+
 def main(argv: list[str] | None = None) -> int:
   args = build_parser().parse_args(argv)
 
   baseline = None
+  baseline_source = "none"
   if not args.no_baseline:
     from .inventory import load_baseline
-    path = args.baseline or (repo_root() / "src" / "Import" /
-                             "CorrectIPResult.csv")
+
+    path = args.baseline or _default_baseline_path()
     if path.exists():
-      baseline = load_baseline(path)
+      baseline, baseline_source = load_baseline(path)
     else:
       print(f"warning: 基线文件不存在，R1 将跳过: {path}", file=sys.stderr)
 
@@ -139,7 +168,8 @@ def main(argv: list[str] | None = None) -> int:
     return 2
 
   report = build_report(observations, baseline,
-                        min_severity=args.min_severity)
+                        min_severity=args.min_severity,
+                        baseline_source=baseline_source)
   report["inputs"] = stats
 
   payload = json.dumps(report, ensure_ascii=False, indent=2)

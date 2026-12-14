@@ -42,10 +42,6 @@ def utc_now_iso() -> str:
   return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
 
 
-def sha256_bytes(data: bytes) -> str:
-  return hashlib.sha256(data).hexdigest()
-
-
 def sha256_file(path: Path) -> str:
   h = hashlib.sha256()
   with path.open("rb") as fh:
@@ -123,9 +119,19 @@ class RunContext:
 class JsonlWriter:
   """append-only JSONL 写入器。
 
-  - 行缓冲 + 显式 flush；崩溃最多丢失操作系统页缓存未落盘的尾部，
-    不会产生半行之外的损坏（读取端跳过无法解析的行并计数）。
-  - fsync 按间隔触发，兼顾吞吐与持久性。
+  持久性语义（如实描述，不含糊）：
+
+  - 每次 `write()` 把整行交给 Python 的用户态缓冲；
+  - 累计 `fsync_every` 行调用一次 `flush()` —— 这是**把用户态缓冲交给
+    操作系统**，不是 `fsync`；
+  - 只有 `close()` 才真正 `fsync` 到磁盘。
+
+  因此进程被 kill 时，最多丢失最后 `fsync_every` 行（它们可能还在
+  Python 缓冲里）；整机掉电时丢失范围更大（操作系统页缓存）。
+  对采集场景这是有意的权衡：每行 fsync 会把吞吐压到个位数。
+
+  崩溃不会产生"半行"之外的损坏：读取端 `iter_jsonl()` 会跳过并计数
+  无法解析的行，而不是静默丢弃文件。
   """
 
   def __init__(self, path: Path, fsync_every: int = 200) -> None:
@@ -143,6 +149,7 @@ class JsonlWriter:
       self.flush()
 
   def flush(self, sync: bool = False) -> None:
+    """把用户态缓冲刷给操作系统。`sync=True` 时才真正落盘。"""
     self._fh.flush()
     if sync:
       os.fsync(self._fh.fileno())

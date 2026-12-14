@@ -7,13 +7,11 @@
 from __future__ import annotations
 
 import json
-import os
 import socket
 import struct
 import sys
 import tempfile
 import threading
-import time
 import unittest
 from pathlib import Path
 
@@ -22,8 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from collect import dns_wire as W
 from collect import dns_probe, evidence, records, reachability, scheduler
 from collect.dns_wire import DNSDecodeError
-from collect.inventory import (Resolver, is_valid_domain, load_baseline,
-                               load_inventory)
+from collect.inventory import (Resolver, is_valid_domain, load_inventory)
 
 
 # ---------------------------------------------------------------------------
@@ -591,11 +588,32 @@ class TestEvidence(unittest.TestCase):
     self.assertEqual(evidence.classify_address("not-an-ip"), "invalid")
     self.assertEqual(evidence.classify_address("2001:4860::8888"), "public")
     # 跨版本判定不能抛 TypeError（原代码 is_private_ip 的隐患）
-    self.assertEqual(evidence.classify_address("0.0.0.0"), "private")
+    # 0.0.0.0 是"未指定地址"，在审查语境下是 DNS 黑洞信号，
+    # 语义上与普通保留段不同，因此单列为 blackhole。
+    self.assertEqual(evidence.classify_address("0.0.0.0"), "blackhole")
+    self.assertEqual(evidence.classify_address("::"), "blackhole")
+
+  def test_classification_is_shared_with_calibrate(self):
+    """两个模块必须用同一套分类规则。
+
+    回归：evidence 与 build_baseline 曾各有一份保留段列表，
+    后者缺 RFC 5737 文档段，导致同一地址在一处是 public、
+    在另一处是 reserved —— 文档段因此可能混进 consensus。
+    """
+    from calibrate import build_baseline as BB
+
+    samples = [
+        "8.8.8.8", "2001:4860::8888", "10.0.0.1", "192.168.1.1",
+        "127.0.0.1", "0.0.0.0", "100.64.0.1", "not-an-ip",
+        "192.0.2.1", "198.51.100.7", "203.0.113.9", "2001:db8::1",
+    ]
+    for ip in samples:
+      with self.subTest(ip=ip):
+        self.assertEqual(evidence.classify_address(ip), BB.classify_ip(ip))
 
   def test_r1_divergence_fires(self):
     obs = _obs(answers=[_a("9.9.9.9")])
-    baseline = {"8.8.8.8": {"example.com": {"1.2.3.4"}}}
+    baseline = {"8.8.8.8": {("example.com", "A"): {"1.2.3.4"}}}
     sig = evidence.rule_r1_answer_divergence(obs, baseline["8.8.8.8"])
     self.assertIsNotNone(sig)
     self.assertEqual(sig.rule, "R1.answer_divergence")
@@ -603,7 +621,7 @@ class TestEvidence(unittest.TestCase):
 
   def test_r1_silent_when_overlap(self):
     obs = _obs(answers=[_a("1.2.3.4"), _a("5.6.7.8")])
-    baseline = {"8.8.8.8": {"example.com": {"5.6.7.8"}}}
+    baseline = {"8.8.8.8": {("example.com", "A"): {"5.6.7.8"}}}
     self.assertIsNone(
         evidence.rule_r1_answer_divergence(obs, baseline["8.8.8.8"]))
 
@@ -613,13 +631,13 @@ class TestEvidence(unittest.TestCase):
 
   def test_r2_private_answer_fires(self):
     obs = _obs(answers=[_a("192.168.1.1")])
-    sig = evidence.rule_r2_link_local_answer(obs)
+    sig = evidence.rule_r2_non_public_answer(obs)
     self.assertIsNotNone(sig)
     self.assertEqual(sig.severity, "high")
 
   def test_r2_silent_on_public(self):
     obs = _obs(answers=[_a("1.2.3.4")])
-    self.assertIsNone(evidence.rule_r2_link_local_answer(obs))
+    self.assertIsNone(evidence.rule_r2_non_public_answer(obs))
 
   def test_r3_echo_mismatch_fires(self):
     obs = _obs(echo={"id_match": False, "name_match": True,
@@ -652,7 +670,7 @@ class TestEvidence(unittest.TestCase):
     self.assertEqual(sig.severity, "info")
 
   def test_summarize_has_no_single_poisoned_metric(self):
-    sig = evidence.rule_r2_link_local_answer(
+    sig = evidence.rule_r2_non_public_answer(
         _obs(answers=[_a("10.0.0.1")]))
     s = evidence.summarize([sig])
     self.assertIn("rules_version", s)
@@ -715,6 +733,48 @@ class TestReachability(unittest.TestCase):
     self.assertIn("supported", info)
     if not info["supported"]:
       self.assertIn("reason", info)
+
+  def test_inventory_probe_is_offline(self):
+    """清单探测只能打本机回环，不得访问真实解析器。
+
+    这条测试锁定"测试不联网"的约束：把清单换成回环地址，
+    验证汇总结构正确，而不是依赖外网状态。
+    """
+    with tempfile.TemporaryDirectory() as td:
+      inv = Path(td) / "resolvers.csv"
+      # 起一个本地监听端口，用一个真实可连的地址
+      listener = socket.socket()
+      listener.bind(("127.0.0.1", 0))
+      listener.listen(1)
+      port = listener.getsockname()[1]
+      inv.write_text(
+          "Region,IPV4,IPV6,Provider\n"
+          f"Global,127.0.0.1,,Local\n",
+          encoding="utf-8")
+      try:
+        report = reachability._probe_resolver_inventory(
+            inv, port=port, timeout=1.0, concurrency=2)
+      finally:
+        listener.close()
+      self.assertEqual(report["targets"], 1)
+      self.assertEqual(report["by_outcome"], {"connected": 1})
+      self.assertIn("Global", report["by_region"])
+      self.assertIn("icmp", report)
+
+  def test_inventory_probe_counts_unreachable(self):
+    with tempfile.TemporaryDirectory() as td:
+      inv = Path(td) / "resolvers.csv"
+      # 绑定后立即关闭 -> 端口上无人监听，connect 会立刻被拒
+      s = socket.socket()
+      s.bind(("127.0.0.1", 0))
+      dead_port = s.getsockname()[1]
+      s.close()
+      inv.write_text(
+          "Region,IPV4,IPV6,Provider\nGlobal,127.0.0.1,,Local\n",
+          encoding="utf-8")
+      report = reachability._probe_resolver_inventory(
+          inv, port=dead_port, timeout=1.0, concurrency=2)
+      self.assertEqual(report["by_outcome"], {"connection_refused": 1})
 
 
 if __name__ == "__main__":

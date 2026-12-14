@@ -11,7 +11,6 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "benchmarks"))
@@ -96,6 +95,32 @@ class TestEngineEquivalence(unittest.TestCase):
                                           engine=engine)
         self.assertNotIn("scheduler_error", counts, engine)
 
+  def test_os_error_path_is_identical(self):
+    """OSError 分支的字段必须逐字段一致。
+
+    早期异步版刻意不写 `os_error`（注释却声称与同步版一致），
+    两个引擎只在 connection-refused 路径相同；遇到 EACCES 等错误就分叉。
+    这里直接用探针层对比，避免依赖真实网络。
+    """
+    import asyncio
+
+    from collect import dns_probe, dns_probe_async
+
+    # 255.255.255.255 在多数平台上给出 EACCES/ENETUNREACH
+    sync = dns_probe.probe_dns("equiv.test", "A", "255.255.255.255",
+                               timeout=0.2, retries=0)
+
+    async def _run():
+      return await dns_probe_async.probe_dns_async(
+          "equiv.test", "A", "255.255.255.255", timeout=0.2, retries=0)
+
+    async_result = asyncio.run(_run())
+
+    self.assertEqual(sync["outcome"], async_result["outcome"])
+    self.assertEqual(set(sync["attempts"][-1]),
+                     set(async_result["attempts"][-1]),
+                     "两个引擎的 attempt 字段集合不一致")
+
   def test_unknown_engine_raises(self):
     ctx = records.RunContext.create(Path("."), {}, {})
     with self.assertRaises(ValueError):
@@ -114,10 +139,24 @@ class TestMemoryMeasurement(unittest.TestCase):
     self.assertGreater(rss, 0)
     self.assertLess(rss, 10_000, "当前 RSS 异常大，可能有泄漏")
 
+  def test_peak_rss_units_are_megabytes(self):
+    """peak 与 current 必须同单位，否则"peak 不可用于增量"的论证失效。
+
+    回归：macOS 的 `ru_maxrss` 是字节，早期实现除以 1e3（得到 KB）
+    却当成 MB 返回，实测报 15908 "MB" 而 current 只有 15.5 MB。
+    旧测试断言 `peak >= current * 0.5` 在这种量级错误下恒真。
+    """
+    peak = peak_rss_mb()
+    current = current_rss_mb()
+    self.assertGreater(peak, 0)
+    self.assertLess(peak / current, 10,
+                    f"peak({peak:.1f}MB) 与 current({current:.1f}MB) 量级不一致，"
+                    "很可能是 ru_maxrss 单位换算错误")
+
   def test_peak_rss_is_not_usable_for_delta(self):
-    """peak 是历史峰值，可能远超当前值 —— 文档化的差异。"""
-    # 分配一块内存再释放
+    """peak 是历史峰值，不会因为释放而下降 —— 文档化的差异。"""
     junk = [bytearray(50 * 1024 * 1024)]
+    _ = junk[0][0]  # 触实内存
     peak_after = peak_rss_mb()
     del junk
     import gc
@@ -125,7 +164,7 @@ class TestMemoryMeasurement(unittest.TestCase):
     gc.collect()
     current = current_rss_mb()
     # peak 不会因为释放而下降
-    self.assertGreaterEqual(peak_after, current * 0.5)
+    self.assertGreaterEqual(peak_after, current)
 
   def test_tracker_measures_real_delta(self):
     with RssTracker() as t:

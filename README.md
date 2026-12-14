@@ -1,205 +1,192 @@
 # GFW-Research
 
-> EN: Research on DNS poisoning, Great Firewall (GFW) path localization, and IP
-> blocking behavior across Chinese network operators. Includes measurement
-> collection, data ingestion, baseline calibration, and visualization.
->
-> 中文: 聚焦中国运营商环境下的 DNS 污染、GFW 路径定位与 IP 封锁行为分析，
-> 包含采集、入库、基准校准与可视化。
+> DNS 污染、GFW 路径定位与 IP 封锁行为的测量研究。
+
+本仓库做三件事：**采集** DNS 观测、**校准**判定基准、**入库**历史数据。
+设计上有一条贯穿始终的约束：
+
+> **采集层只记录观测事实，不下结论。判定被隔离在带版本号的规则层里，
+> 每条信号都附带 `limitations` 说明它不能证明什么。**
+
+这不是洁癖。仓库的历史代码里绝大多数 bug 都属于同一类：
+**把一种信息当成另一种信息**。比如把 DNS 服务器的地址族当成查询类型
+（导致所有 AAAA 数据丢失），或者把被截断的 UDP 响应当成"没有答案"。
 
 ---
 
-## 这个项目现在怎么做测量
+## 快速开始
 
-核心原则：**采集层只记录观测事实，不下结论。** 判定被隔离在带版本号的规则层里，
-每条信号都附带 `limitations` 说明它**不能**证明什么。
-
-这条原则不是洁癖。回看这个仓库的历史代码，绝大多数 bug 都属于同一类：
-**把一种信息当成另一种信息**。例如用 DNS 服务器的地址族当作查询类型
-（导致所有 AAAA 数据丢失），或者把被截断的 UDP 响应当作"没有答案"。
-
-### 三层结构
-
-```
-采集 (collect)  →  入库 (ingest)  →  分析/校准 (calibrate + Database)
-   记录观测          结构化历史数据        建立基准、产出信号
-```
-
-| 层 | 位置 | 职责 | 依赖 |
-|---|---|---|---|
-| 采集 | `src/collect/` | DNS 探测、原始证据保留、断点续采 | 仅标准库 |
-| 校准 | `src/calibrate/` | 域名列表、多解析器实测基准 | 仅标准库 |
-| 入库 | `src/ingest/` | 历史 CSV → MongoDB，schema 驱动 | pymongo（仅入库时需要）|
-
----
-
-## 🗂 目录结构
-
-```
-src/
-    collect/                  # ★ 采集层（仅标准库）
-        dns_wire.py             DNS 报文编解码（含 TCP 帧）
-        dns_probe.py            单次探测（同步）+ TCP 回退
-        dns_probe_async.py      异步探测（默认执行路径）
-        reachability.py         跨平台 TCP/ICMP 可达性
-        inventory.py            清单加载与校验（CSV / JSON）
-        records.py              记录 schema + JSONL 持久化
-        scheduler.py            并发调度 + 断点续采 + 并发度推导
-        evidence.py             证据规则 R1–R8（输出信号，非结论）
-        collect_dns.py          采集 CLI
-        analyze.py              分析 CLI
-    calibrate/                # ★ 校准层
-        domains.py              域名列表（Tranco → JSON，带元数据/分组）
-        build_baseline.py       多解析器实测基准（含解析器健康度）
-    ingest/                   # ★ 入库层
-        fields.py               字段解析（兼容所有历史格式）
-        schemas.py              数据源声明
-        loader.py               流式读取 + 批量写 + 统计
-        traceroute.py           traceroute 文本/JSON 解析
-        ingest_cli.py           入库 CLI
-    Database/                 # 历史分析模块（聚合/绘图已优化）
-        Graph/aggregate.py      单次扫描替代重复全表扫描
-        Graph/DNSPoisoningPlot.py
-        Graph/GFWLocationPlot.py
-    Import/                   # 输入清单
-        domains_list.json       ★ 2 万域名，Tranco 构建，带元数据
-        dns_servers.csv         35 个解析器（20 Global / 15 China）
-    scripts/                  # 历史脚本（部分已被 ingest 取代）
-legacy/                       # 已退役代码（保留用于追溯 bug 成因）
-docs/DATA_POLICY.md           # 仓库体积与数据分发策略
-tests/                        # 离线测试（不联网、不依赖大数据）
-benchmarks/                   # 性能基准（含内存测量工具 memprobe.py）
-data/                         # 采集输出（gitignored）
-```
-
----
-
-## 📦 依赖
-
-**核心三层（`collect` / `calibrate` / `ingest`）只依赖 Python 标准库**，
-不需要安装任何第三方包：
-
-```bash
-export PYTHONPATH=src
-python -m collect.collect_dns --dry-run --limit 10   # 直接可跑
-```
-
-这一点已用零依赖的纯净 venv 实测验证（17 个核心模块全部可导入）。
-
-第三方依赖只服务于**历史数据分析与绘图**：
-
-```bash
-python -m venv .venv
-source .venv/bin/activate        # Windows: .venv\Scripts\activate
-pip install -r requirements.txt
-```
-
-依赖清单由 `pip-compile` 从 `requirements.in` 生成，当前
-**已知漏洞数为 0**。维护方法与升级验证流程见
-[`docs/DEPENDENCIES.md`](docs/DEPENDENCIES.md)。
-
----
-
-## ▶️ Quick Start
-
-### 采集
+核心三层**只依赖 Python 标准库**，不需要安装任何第三方包。
 
 ```bash
 export PYTHONPATH=src
 
-# 1. 先看计划规模（不发起任何网络请求）
+# 1. 看计划规模（不发起任何网络请求）
 python -m collect.collect_dns --dry-run --limit 100
 
-# 2. 小样本采集 —— 写入 append-only JSONL + 断点库
-#    并发度默认按机器自动推导（8c16t/32GB → 约 280）
+# 2. 小样本采集：append-only JSONL + SQLite 断点库
 python -m collect.collect_dns --limit 100 --qtypes A,AAAA
 
-# 3. 中断后原命令重跑即自动续采（断点库 data/progress.sqlite）
+# 3. 中断后原命令重跑即自动续采
 python -m collect.collect_dns --limit 100 --qtypes A,AAAA
 
-# 4. 生成可审计的信号报告（不输出"污染"结论）
+# 4. 中断后核对到底采到了多少（缺 run_end 说明被强杀）
+python -m collect.collect_dns --inspect data/<run_id>.jsonl
+
+# 5. 生成可审计的信号报告（不输出"污染"结论）
 python -m collect.analyze data/<run_id>.jsonl --out data/report.json
 ```
 
-### 校准基准（判定"异常"的前提）
-
-没有基准就说"这个答案是异常的"，等于没有尺子就报长度。
+正式采集前，先确认哪些解析器**从本采集点根本连不上**：
 
 ```bash
-# 重建域名列表（Tranco → JSON，2 万域名）
-python -m calibrate.domains --target 20000
+# 独立预检：TCP/53 可达性 + 非特权 ICMP 支持情况
+python -m collect.reachability
 
-# 从当前采集点实测构建基准
-python -m calibrate.build_baseline --sample 300 --out data/baseline.json
+# 或把它挂在采集启动前（预检结果不进采集记录）
+python -m collect.collect_dns --limit 100 --preflight
 ```
 
-基准里会记录**采集点位置**、**每个解析器的可用率**、以及每条共识的
-**质量等级**。这些不是装饰 —— 实测从境外访问某些中国解析器失败率高达 98%，
-不记录这一点就会把"没测到"当成"没有异常"。
+可达性预检的价值在于：连不上的解析器仍会被采集（产生 `timeout` 记录），
+但知道它们不可达，才不会把"没测到"误读成"没有异常"。
 
-### 历史数据入库
+历史数据入库（dry-run 不需要 MongoDB）：
 
 ```bash
-# 先验证解析，不连数据库
-python -m ingest.ingest_cli --dry-run
-
-# 真实入库（需 pymongo + MongoDB）
-python -m ingest.ingest_cli
+python -m ingest.ingest_cli --dry-run            # 只解析并出质检报告
+python -m ingest.ingest_cli --source cm_dnsp     # 真实入库，需要 pymongo + MongoDB
 ```
 
-### 测试
+测试：
 
 ```bash
-python3 -m unittest discover -s tests -p "test_*.py"
+python -m unittest discover -s tests -p "test_*.py"    # 188 项，全部离线
 ```
-
-全部离线：不联网、不需要原始数据集。
 
 ---
 
-## 🔑 TCP 回退（为什么必须有）
+## 目录结构
 
-DNS 的 UDP 响应有大小限制。响应放不下时，解析器会设置 `TC`(truncated) 位，
+```
+src/
+    collect/                    ★ 采集层（零第三方依赖）
+        dns_wire.py               DNS 报文编解码（含 TCP 长度前缀）
+        dns_probe.py              单次探测（同步）+ TCP 回退
+        dns_probe_async.py        异步探测（默认执行路径）
+        scheduler.py              并发调度、断点续采、并发度推导
+        records.py                记录 schema + JSONL 持久化
+        evidence.py               证据规则 R1–R8（输出信号，非结论）
+        inventory.py              清单加载与校验；两种基线格式加载
+        addressing.py             IP 地址分类（唯一实现，供两层共用）
+        config.py                 路径解析（无硬编码绝对路径）
+        collect_dns.py            采集 CLI（含 --preflight / --inspect）
+        analyze.py                分析 CLI
+        reachability.py           TCP/ICMP 可达性（独立 CLI + 采集预检）
+    calibrate/                  ★ 校准层（零第三方依赖）
+        domains.py                Tranco → 带元数据的域名列表
+        build_baseline.py         多解析器实测基准（含解析器健康度）
+    ingest/                     ★ 入库层（仅真实入库时需要 pymongo）
+        fields.py                 字段解析（兼容所有历史格式）
+        schemas.py                数据源声明（按列语义，不按列位置）
+        loader.py                 流式读取 + 批量写 + 质检统计
+        traceroute.py             traceroute / GFWLocation 解析
+        ingest_cli.py             入库 CLI
+    Import/                     输入清单（见下表）
+
+legacy/                         已退役代码（见 legacy/README.md）
+    Database/                     历史 MongoDB 分析与绘图
+    scripts/                      旧采集脚本
+    tests/                        legacy 的回归测试（13 项）
+    Database_*.py / scripts_*.py  最早的入库脚本
+
+tests/                          活跃链路的离线测试（188 项）
+benchmarks/                     性能与内存基准
+docs/                           数据策略、依赖治理
+data/                           采集输出（gitignored）
+```
+
+### 输入清单（`src/Import/`）
+
+| 文件 | 内容 | 用途 |
+|---|---|---|
+| `domains_list.csv` | 10,000 个域名（含表头） | 采集的**种子**清单 |
+| `domains_list_old.csv` | 9,999 个域名（无表头） | 早期清单，**当前代码不引用** |
+| `dns_servers.csv` | 35 个解析器（20 Global / 15 China） | 被测量的解析器 |
+| `CorrectIPResult.csv` | 8.8.8.8 单视角历史快照 | R1 的弱基线（会过期） |
+| `createDB.js` | MongoDB 建库脚本 | 口令从环境变量读取 |
+
+`domains_list.csv` 里混有约 20 个构造域名（如 `0123456789nonexistent.com`、
+`0a7baba6f0.com`）。它们会被采集、会被如实记录，但**不应参与统计**。
+要得到干净的列表，用校准层重建：
+
+```bash
+# 需要网络：从 Tranco 下载 top-1m
+python -m calibrate.domains --target 20000
+
+# 用已缓存的 data/domains_raw/tranco.zip，不联网
+python -m calibrate.domains --no-fetch --target 20000
+```
+
+生成的 `data/domains_list.json` 携带来源/快照日期/分组标签，
+采集层会**优先**使用它（存在时），否则回退到 `src/Import/domains_list.csv`。
+
+---
+
+## 三层职责
+
+| 层 | 位置 | 职责 | 第三方依赖 |
+|---|---|---|---|
+| 采集 | `src/collect/` | DNS 探测、原始证据保留、断点续采 | 无 |
+| 校准 | `src/calibrate/` | 域名列表、多解析器实测基准 | 无 |
+| 入库 | `src/ingest/` | 历史 CSV → MongoDB，schema 驱动 | `pymongo`（仅真实入库） |
+
+"零第三方依赖"由 `tests/test_contracts.py` 用 AST 检查锁定：
+核心层任何文件顶层出现非标准库 import 都会让测试失败；唯一的例外
+`ingest_cli.py` 里延迟导入的 `pymongo` 必须显式登记在白名单里。
+
+---
+
+## TCP 回退（为什么必须有）
+
+DNS 的 UDP 响应有大小限制。响应放不下时，解析器设置 `TC`(truncated) 位，
 只返回**部分**记录，完整答案要用 TCP 重查。
 
 不做 TCP 重查会发生什么：下游看到"没有 A 记录"，于是把它当成
 "这个域名没有 A 记录"——**一个纯粹的技术限制被误读成测量结论**。
 
-实测（关闭 EDNS 强制触发截断，200 个域名）：
-
-| 配置 | 截断触发 | 通过 TCP 修复 | 耗时 |
-|---|---|---|---|
-| `tcp_fallback=True`（默认） | 146 (73%) | 146 (100%) | 3.8s |
-| `tcp_fallback=False` | — | — | 3.4s |
-
-**73% 的域名答案会不完整**，代价只是 12% 的额外时间。
-
-关闭方式（不推荐）：
-
-```bash
-python -m collect.collect_dns --no-tcp-fallback   # 会记录风险警告
-```
-
-证据层用规则 `R8` 显式标注截断：
+`tcp_fallback` 默认为 `True`。关闭时 CLI 会**打印风险警告**，
+并且证据层用规则 `R8` 显式标注这些观测：
 
 - `R8.truncation_resolved`（severity=info）—— 已用 TCP 拿到完整答案
 - `R8.truncation_unresolved`（severity=low）—— TCP 也失败了，
   **该观测的答案集合不完整，不能据此判断记录是否存在**
 
+```bash
+python -m collect.collect_dns --no-tcp-fallback   # 会打印警告
+```
+
 ---
 
-## ⚡ 并发模型
+## 并发模型
 
-### 自动推导，不是拍脑袋的数字
+### 并发度怎么来的
 
 ```bash
 python -m collect.collect_dns --dry-run --limit 100
-# 并发度:      280 (自动推导)
-#   依据: CPUs=16, Little's Law 需要 280, 内存允许 20480
-# 执行引擎:    async
+# 并发度:      400 (自动推导)
+#   依据: CPUs=10, Little's Law 需要 480, 内存上限 20480, 假设有效延迟 1600.0ms
 ```
 
-推导基于 Little's Law 与内存上限，过程会打印出来供审计。
+推导过程会打印出来供审计，不是拍脑袋的魔数。公式是
+`min(内存上限, max(吞吐×有效延迟, 64), 4096)`。
+
+两个容易误读的点：
+
+- **`CPU` 不参与 async 建议值**。这是 IO 等待型负载，`cpu_total`
+  只用于给出 threads 引擎的对照上限。
+- **`有效延迟` 不是 RTT**，而是"占位时间"，包含超时(3s)与重试。
+  用 8ms 的 RTT 去套 Little's Law 会严重低估所需并发。
+
 也可 `--concurrency N` 手动覆盖。
 
 ### 两个执行引擎
@@ -209,94 +196,41 @@ python -m collect.collect_dns --engine async     # 默认
 python -m collect.collect_dns --engine threads   # 对照 / 调试
 ```
 
-实测（24,000 任务，并发 200，真实 DNS 查询）：
+两者产出的记录结构完全同构（有测试锁定）。选 async 作为默认是**工程理由**：
+事件循环单线程，阻塞调用会立刻卡住整个循环而暴露出来，
+不会悄悄占住一个线程。
 
-| 引擎 | 吞吐 | 内存增量 | 错误 |
-|---|---|---|---|
-| async | 764 ops/s | +25 MB | 0 |
-| threads | 787 ops/s | +11 MB | 0 |
+### 内存：两个被纠正的错误结论
 
-两者性能相当。**选 async 是工程理由，不是性能**：事件循环单线程，
-阻塞调用会立刻卡住整个循环而暴露出来，不会悄悄占住一个线程。
+这里只写结论；测量方法的完整复盘见
+[`src/collect/README.md`](src/collect/README.md#-测量方法的教训重要)。
 
-### 真实瓶颈是对端限速
+1. **不要用 `ru_maxrss` 测增量内存。** 它是历史峰值且从不下降。
+   用真实 RSS 复测：2000 线程只占 +5.0 MB，asyncio 在各并发档位增量 < 0.1 MB。
+   内存从来不是瓶颈。
+2. **"并发受信号量限制"不等于"task 延迟创建"。** 早期实现一次性
+   `ensure_future` 全部计划，20 万 task 就要 233 MiB；全量计划（70 万单元）
+   约 816 MiB。现在只维持 `concurrency` 个在飞任务，
+   峰值内存与计划总量无关。
 
-实测 3000 次真实查询，并发从 512 提到 1024，吞吐停在 313 ops/s
-不再增长。**开更多并发不会更快**，只会增加被解析器限速或拉黑的风险。
-
-8c16t/32GB 建议：**并发 200–400**。
-
-### ⚠️ 关于内存测量的一条教训
-
-开发过程中曾用 `resource.getrusage().ru_maxrss` 测内存，得出
-"每线程 25–42MB、512 并发要 36GB"的结论，并据此决定架构。**这个结论是错的。**
-
-`ru_maxrss` 是进程**历史峰值且从不下降**，且 macOS 的线程栈是惰性分配。
-用真实 RSS 复测：
-
-| 并发 | 线程内存 | asyncio 内存 |
-|---|---|---|
-| 256 | +0.0 MB | +0.0 MB |
-| 512 | +0.4 MB | +0.0 MB |
-| 2000 | +2.2 MB | +0.0 MB |
-
-`benchmarks/memprobe.py` 提供了跨平台的正确实现，
-`tests/test_concurrency.py` 把结论固化成了回归测试。
+**真实瓶颈是对端限速**：实测并发从 512 提到 1024，吞吐停在约 313 ops/s
+不再增长。8c16t/32GB 上建议 **并发 200–400**。
 
 ---
 
-## ⚠️ 已知问题
-
-### 已修复
-
-| 原问题 | 位置 | 修复 |
-|---|---|---|
-| UDP 截断 (TC=1) 未重查，缺失答案被误读为"无记录" | `dns_probe.py` | TCP 回退 + 证据规则 R8 |
-| IP 列用 `+` 拼接，解析 100% 失败 | 旧 `CSV_DB_*.py` | `src/ingest/`，830 万行零拒绝 |
-| 把解析结果列当作 `dns_server` 列 | 同上 | schema 按列语义定位 |
-| `record_type` 用 DNS 服务器地址族推导，AAAA 全丢 | `Error_Codes.py` | 退役（见 `legacy/`）|
-| `error_code` 固定切片，截出 `'erying'` 等垃圾 | `error_code_dnspoisoning.py` | 退役（见 `legacy/`）|
-| 域名列表混入 36 个构造域名、447 个已过时 | `domains_list.csv` | Tranco 重建为 JSON |
-| 基准只有 8.8.8.8 单视角、无 AAAA、无时间戳 | `CorrectIPResult.csv` | `calibrate/` 多解析器实测基准 |
-| 全量 `list` 驻留后逐条 `insert_one` | 旧 `CSV_DB_*.py` | 流式 + 批量，峰值 48MB |
-| 同一集合按解析器重复全表扫描 36 遍 | `DNSPoisoningPlot.py` | 单次扫描，10.9x |
-| `val is False` 对字符串恒为 False | `GFWLocationPlot.py` | `_to_bool()` |
-| O(n²) 去重叠且赋值互相覆盖 | `GFWLocationPlot.py` | 空间网格，O(n) |
-| `gc.collect()` 每 1000 条 | `Database_Table_Merge.py` | 每 100,000 条，915x |
-| `max(CPU_CORES*2, 128)` 应为上限 | `Database_Table_Merge.py` | `min(CPU_CORES, 16)` |
-| 硬编码 `/home/...`、`E:\...` 路径 | 多处 | 全部改为项目根相对定位 |
-| 依赖存在 126 个已知漏洞（含 6 critical） | `requirements.txt` | 升级至 0 漏洞，见 [`docs/DEPENDENCIES.md`](docs/DEPENDENCIES.md) |
-| `dnspython` 声明为依赖但代码从未使用 | `requirements.in` | 移除直接声明（仍作 pymongo 传递依赖）|
-
-### 仍存在
-
-| 严重度 | 问题 | 位置 |
-|---|---|---|
-| — | ~~仓库追踪 2.2 GB 原始数据~~ | 已解决：降至 1.4 MB，见 [`docs/DATA_POLICY.md`](docs/DATA_POLICY.md) |
-| 中 | `scapy`/`tracert` 探测仅 Windows 可用 | `scripts/GFW_Location_IPBlocking.py` |
-| 中 | 部分历史脚本仍依赖 MongoDB 才能跑 | `Database/`、`scripts/` |
-| 低 | 采集点单一（当前在新加坡），无法代表中国本地视角 | 见下方「诚实性边界」|
-
----
-
-## 🧪 诚实性边界
+## 诚实性边界
 
 ### 采集点决定能看到什么
 
-当前基准在**新加坡**（AS16509）构建。这带来一个必须写明的限制：
+用境外客户端查询中国解析器，看到的是**这些解析器对境外来源的响应**，
+不是中国用户的响应。
 
-> 用境外客户端查询中国解析器，看到的是**这些解析器对境外来源的响应**，
-> 不是中国用户看到的响应。
-
-实测证据：6 个中国解析器从新加坡访问失败率 98%，
-而 Baidu/DNSPod 只有 0.3–0.5%。这说明连通性差异巨大，
+基准文件里记录了 `vantage_point` 与每个解析器的可用率，
+不同采集点的基准不会被静默混用。实测从境外访问 6 个中国解析器
+失败率高达 98%，而 Baidu/DNSPod 只有 1% 上下。这说明连通性差异巨大，
 不能用一份境外基准去判定国内行为。
 
-基准文件里记录了 `vantage_point`，不同采集点的基准不会被静默混用。
-
 ### 分歧不等于审查
-
-`split` / 分歧有两种性质完全不同：
 
 | 状态 | 含义 | 是审查证据吗 |
 |---|---|---|
@@ -304,8 +238,7 @@ python -m collect.collect_dns --engine threads   # 对照 / 调试
 | `blackhole_divergence` | 一侧返回 `0.0.0.0` / 环回 | 是，强信号 |
 
 实测 300 域名抽样：25 个 `geo_divergence` **全部**是 Akamai/Google/AWS
-的不同边缘节点，**没有一个**是审查。把它们混称为 `split`
-会被误读成 25 个审查案例。
+的不同边缘节点。把它们混称为 `split` 会被误读成 25 个审查案例。
 
 ### 报告输出的是信号，不是结论
 
@@ -313,7 +246,7 @@ python -m collect.collect_dns --engine threads   # 对照 / 调试
 python -m collect.analyze data/run.jsonl --out data/report.json
 ```
 
-每条信号都带 `limitations` 字段，例如：
+每条信号都带 `limitations`，例如：
 
 ```json
 {
@@ -327,21 +260,26 @@ python -m collect.analyze data/run.jsonl --out data/report.json
 }
 ```
 
----
-
-## 🛠 脚本索引
-
-| 命令 | 作用 |
-|---|---|
-| `collect.collect_dns` | **采集**：诚实的 DNS 观测记录 |
-| `collect.analyze` | **分析**：证据化信号报告 |
-| `calibrate.domains` | **校准**：构建域名列表 |
-| `calibrate.build_baseline` | **校准**：构建实测基准 |
-| `ingest.ingest_cli` | **入库**：历史数据流式写入 Mongo |
+`analyze` 的输出里**故意没有** `poisoned_domains` 字段。
+把信号数当作污染数是误读，报告里已写入 `disclaimer`。
 
 ---
 
-## 📊 数据语义
+## 证据规则
+
+共 8 条规则（R1–R8）。每条都是纯函数，带版本号 `evidence.rules.v1`，
+随信号一起输出，便于历史结果复算。
+
+其中只有 **R2/R3 是强信号**，R1/R6/R7 需要独立佐证，
+**R4/R5/R8 根本不是审查证据**（分别是可用性事实、原因不可区分、
+数据完整性提示）。
+
+逐条定义、`severity` 与 `limitations` 见
+[`src/collect/README.md#证据规则`](src/collect/README.md#证据规则)。
+
+---
+
+## 数据语义
 
 | 目录 | 描述 | Meaning |
 |---|---|---|
@@ -350,9 +288,67 @@ python -m collect.analyze data/run.jsonl --out data/report.json
 | IPBlocking | IP 层连接阻断证据 | IP-level blocking |
 | CompareGroup | 跨阶段/运营商对照 | Comparative groups |
 
+原始数据放在 `Lib/`（7.2 GB，gitignored），由 `ingest` 流式读取。
+可重生成的图放在 `Pic/`（88 MB，gitignored），由 `legacy/Database/Graph`
+下的脚本产出。
+
 ---
 
-## 🧬 方法
+## 脚本索引
+
+| 命令 | 作用 |
+|---|---|
+| `collect.collect_dns` | **采集**：诚实的 DNS 观测记录（含 `--preflight` / `--inspect`）|
+| `collect.analyze` | **分析**：证据化信号报告 |
+| `collect.reachability` | **预检**：本采集点到各解析器的 TCP/53 可达性 |
+| `calibrate.domains` | **校准**：构建域名列表 |
+| `calibrate.build_baseline` | **校准**：构建实测基准 |
+| `ingest.ingest_cli` | **入库**：历史数据流式写入 Mongo |
+
+---
+
+## 已知限制
+
+**测量能力边界**（本仓库测不到什么）：
+
+| 严重度 | 问题 | 位置 |
+|---|---|---|
+| 中 | 采集点单一（当前在境外），无法代表中国本地视角 | 见「诚实性边界」|
+| 中 | 未做 EDNS Client Subnet 探测，R6 的 GeoDNS 混淆无法排除 | `evidence.py` |
+| 中 | 无法观测"第三方注入包"的源地址（UDP connect 后内核过滤）| `dns_probe.py` |
+
+**实现缺口**（仍需注意）：
+
+| 严重度 | 问题 | 现状 |
+|---|---|---|
+| 低 | `domains_list.csv` 混有约 20 个构造域名 | 用 `calibrate.domains` 重建 |
+| 低 | 历史分析代码（`legacy/`）需要 MongoDB 才能跑 | `legacy/Database/` |
+| 低 | `data/baseline.json` 是 gitignored 的本地产物 | 缺失时 `analyze` 自动回退 CSV 基线 |
+
+**已经修掉的缺口**（曾经存在，现在有测试锁定）：
+
+| 曾经的缺口 | 现在的行为 |
+|---|---|
+| `analyze` 只认 CSV 基线，多解析器基准无消费方 | 支持 `calibration.baseline.v1` JSON，默认优先使用 |
+| R1 只有 8.8.8.8 一个视角（34/35 解析器跳过） | 用多解析器基准后 35 个解析器都可参与 |
+| R1 跨地址族误报（IPv4 基线判 AAAA 恒不交） | 基线键为 `(domain, qtype)`，按类型精确匹配 |
+| `reachability.py` 未接入任何入口 | 独立 CLI + 采集 `--preflight` |
+| 两处 IP 分类规则不一致（文档段被判 public 混入 consensus） | 统一到 `collect/addressing.py`，有跨模块一致性测试 |
+| 非法 IP 原样写进 IP 阻断表 | 校验型解析，非法值计入 `field_issues` |
+| 非 ASCII 标签被 R3 误判为路径改写 | 解码层标记，R3 跳过逐字节比较 |
+| 并发度推导目标 700 ops/s 超实测上限 313 | 以实测为基准推导，并夹到 200–400 区间 |
+
+**数据完整性说明**（真实存在，已如实上报）：
+
+- 原始 `bdc_dnsp` 数据里有**字符级损坏**：DNS 错误消息被按字符拆进了列表
+  （`['T','h','e',' ',...]`）。解析会保留其中合法的 IP，并把损坏计入
+  `field_issues` / `corrupted_rows`。这不是解析器的问题，是源数据本身脏。
+- JSONL 持久性窗口：每 200 行 flush，只有 close 才 fsync。`kill -9`
+  可能丢最后约 200 行（详见 [`src/collect/README.md`](src/collect/README.md#模块)）。
+
+---
+
+## 方法
 
 1. 主动探测，记录完整原始证据（flags / TTL / 回显 / 报文哈希）
 2. 规则化推断，每条规则标注它**不能**证明什么
@@ -361,44 +357,57 @@ python -m collect.analyze data/run.jsonl --out data/report.json
 
 ---
 
-## 🔒 伦理与合规
+## 伦理与合规
 
 - 所有探测应遵守当地法律法规与服务协议
 - 禁止对非授权目标进行大规模主动探测
 - 本项目默认探测目标是**公共 DNS 解析器**，查询的是**公开域名**
 
+### 哪些代码会联网
+
+这是使用者最该先知道的一件事。活跃链路的网络出口只有两处：
+
+| 位置 | 何时联网 | 可否离线 |
+|---|---|---|
+| `collect.*`（采集） | 执行采集命令时向公开 DNS 解析器发查询 | `--dry-run` 完全不联网 |
+| `calibrate.domains` | 下载 Tranco 榜单（`urllib.request`）| `--no-fetch` 复用本地缓存 |
+
+其余模块（`analyze`、`ingest`、`build_baseline` 的基准组装部分、
+全部测试）都**不联网**。测试套件里没有真实网络请求：
+DNS 探针用本地假解析器（`tests/test_tcp_fallback.py`、`test_collect.py`）。
+
+`ingest` 只读本地 `Lib/`；只有真实入库（非 `--dry-run`）时才连本地 MongoDB。
+
 ---
 
-## 📄 License
+## License
 
 MIT License，详见 `LICENSE`。
 
 ---
 
-## 🤝 贡献
+## 贡献
 
-欢迎提交：
-
-- 新的检测启发式（**请附 `limitations`，说明它不能证明什么**）
-- 更高质量的路径定位算法
-- 数据清洗改进
+欢迎提交新的检测启发式、更高质量的路径定位算法、数据清洗改进。
 
 PR 前请确认：
 
 ```bash
-python3 -m unittest discover -s tests -p "test_*.py"
+python -m unittest discover -s tests -p "test_*.py"
 ```
+
+新增的判定规则**必须附 `limitations`**，说明它不能证明什么。
 
 ---
 
-## 🗺 Roadmap
+## Roadmap
 
 - [x] TCP 回退：`TC=1` 时自动用 TCP 重查
-- [ ] 未连接 socket / 抓包以观测第三方注入包的源地址
+- [x] 仓库瘦身：原始数据移出 Git 追踪（追踪体积约 1.4 MB）
+- [x] 异步引擎内存与计划总量解耦
 - [ ] EDNS Client Subnet 探测，排除 GeoDNS 混淆
+- [ ] 未连接 socket / 抓包以观测第三方注入包的源地址
 - [ ] 多采集点基准合并（需境内机器配合）
-- [x] 仓库瘦身：原始数据移出 Git 历史（2.2 GB → 1.4 MB）
-- [x] 依赖安全：126 个漏洞 → 0
 - [ ] BGP 异常关联
 
 ---

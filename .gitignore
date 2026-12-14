@@ -2,30 +2,18 @@
 # GFW-Research
 # ============================================================
 
-# --- 采集 / 基准输出（体积大且随运行变化）---
+# --- 采集 / 校准输出（体积大、随运行变化、可重生成）---
 /data/*.jsonl
 /data/*.json
 /data/*.sqlite
 /data/*.sqlite-*
 /data/domains_raw/
+/data/backup/
 !data/.gitkeep
 
-# 输出目录
+# --- 可重生成的图（由 legacy/Database/Graph 脚本产出）---
 /Pic/**/*.png
 /output/
-
-# --- 大数据集（原始测量数据不入库）---
-# 数据通过 Lib/*.7z 分发；解压产物不提交
-/Lib/_extracted/
-/Lib/Data-2024-11/
-/Lib/Data-2025-1/
-/Lib/Data-2025-2/
-/Lib/China-Mobile/
-/Lib/AfterDomainChange/China-Mobile/DNSPoisoning/*.csv
-/Lib/AfterDomainChange/China-Telecom/DNSPoisoning/*.csv
-/Lib/AfterDomainChange/Problematic-Data/**/*.csv
-/Lib/BeforeDomainChange/**/*.csv
-*.tar.gz
 
 # --- Python ---
 __pycache__/
@@ -34,35 +22,21 @@ __pycache__/
 *.so
 .Python
 build/
-develop-eggs/
 dist/
-downloads/
-eggs/
-.eggs/
-lib64/
-parts/
-sdist/
-var/
-wheels/
 *.egg-info/
-.installed.cfg
-*.egg
-
-# 虚拟环境
+.eggs/
 .venv/
 venv/
-ENV/
 env/
+ENV/
 
-# 测试与覆盖率
+# --- 测试 / 类型检查缓存 ---
 .pytest_cache/
 .coverage
 .coverage.*
 htmlcov/
 .tox/
 .nox/
-
-# 类型检查 / 格式化缓存
 .mypy_cache/
 .ruff_cache/
 .dmypy.json
@@ -86,21 +60,15 @@ Thumbs.db
 .env.*
 *.local
 
-# --- 其它 ---
-Research/
+# --- 归档与备份 ---
+*.tar.gz
+*.bundle
 
-# --- 已追踪的历史大数据（新增改动不再入库）---
-# 这些文件历史上已进入索引；.gitignore 对已追踪文件不生效，
-# 需要用 `git rm --cached` 处理（见 docs/DATA_POLICY.md）
-/Lib/AfterDomainChange/China-Mobile/Error/
-/Lib/AfterDomainChange/China-Mobile/DNSPoisoning/*.csv
-/Pic/**/*.png
-
-# --- Lib/ 原始测量数据（通过 7z 归档分发，不入库）---
+# --- 原始测量数据 ---
+# Lib/ 下的大数据集通过 7z 归档分发，不入库；解压产物同样不提交。
+# 注意：.gitignore 只对未追踪文件生效。若某个数据文件历史上已进入
+# 索引，需要显式 `git rm --cached`（见 docs/DATA_POLICY.md）。
+/Lib/_extracted/
 /Lib/AfterDomainChange/
 /Lib/BeforeDomainChange/
 /Lib/*.7z
-
-# 历史重写前的完整备份（确认无误后可手动删除）
-/data/backup/
-*.bundle
